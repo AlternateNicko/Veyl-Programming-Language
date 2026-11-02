@@ -405,6 +405,12 @@ class HashMap:
 
 class ANY:
     pass # this just marks the datatype for <any> SSE
+class Predefined:
+    pass # makes an predefined variable.
+class VeyFunction:
+    pass
+class VeyClass:
+    pass
 
 class VEY:
     """
@@ -494,16 +500,16 @@ class VEY:
         # where module_class is the class object of that library
         
         # CONFIGURATIONS
-        self.version = "1.0.9" # current version
+        self.version = "1.1.0" # current version
         self.version_info = {
             "major": 1,
-            "minor": 0,
-            "micro": 9,
+            "minor": 1,
+            "micro": 0,
             "level": "final",
             "serial": 0
         }
-        self.cli_version = "0.9.1"
-        self.required_py_version = ">=3.8.0"
+        self.cli_version = "1.0.0"
+        self.required_py_version = ">=3.9.0"
         self.program_version = "1.0.0" # your programs choice
         
         self.path = Path.cwd() if path is None else path # current program directory
@@ -638,6 +644,8 @@ class VEY:
         # Names explicitly declared with `global` for each active function/method scope.
         # Only these names are allowed to write changes back to the caller scope.
         self.global_scope = []
+        self.protected = {} # name: [state (public, private, class static), value]
+        self.predefined_var = {} # name: type
         self.recursion_md = {}
         self.cache = {
             "eval": {}, # for evaluation (v1.0.3)
@@ -664,6 +672,11 @@ class VEY:
             "LocalBoundError": False,
             'FileNotFoundError': False,
             "FileExistsError": False,
+            "IsADirectoryError": False,
+            "NotADirectoryError": False,
+            "PermissionError": False,
+            "OSError": False,
+            "InternalError": False,
             
             'QuitError': False # Use for quit(), doesn't throw an error message, but does stop the program without directly ending the main python program
         }
@@ -1489,6 +1502,8 @@ class VEY:
                     "isprotected": False,
                     "Immutable": False
                 }
+            elif self.variable_info[v]["isprotected"] and v in self.protected and self.variables[v] != self.protected[v][1]:
+                self.protected[v][1] = self.variables[1]
             self.constants[v][1] = self.variables[v]
         
         # class variables
@@ -2487,7 +2502,7 @@ class VEY:
         elif instruction.startswith("func "):
             self.function_creation(instruction, acc, data_type, isclass)
     
-    def function_creation(self, instruction, acc_type, dt="<any>", isclass=False, isstatic=False):
+    def function_creation(self, instruction, acc_type, dt="<any>", isclass=False, isstatic=False, protected=False):
         types = acc_type
         start = self.cnt
         ogc = self.og_c
@@ -2521,6 +2536,8 @@ class VEY:
                 self.func_scope[self.func_name]["functions"][name] =  {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc}
                 self.func_scope[self.func_name]['functions'].update(self.functions)
                 self.func_scope[self.func_name]['functions'][name]['datatype'] = dt
+        if protected:
+            self.protected[name] = ["public" if acc_type in ["pub", "plain"] else "private", VeyFunction]
         self.cnt = count - 1
         self.og_c = eogc
     
@@ -3296,6 +3313,14 @@ class VEY:
                         value = get_val.split(",")
                         for get_val in value:
                             get_val = get_val.strip()
+                            if get_val in vey.protected or (
+                                get_val not in vey.variables.keys() or
+                                get_val not in vey.functions.keys() or
+                                get_val not in vey.objects.keys() or
+                                get_val not in vey.classes.keys()
+                            ):
+                                self.error(139, get_val)
+                                return
                             if get_val in vey.variables.keys():
                                 variables[get_val] = vey.variables[get_val]
                             if get_val in vey.functions.keys():
@@ -3309,24 +3334,42 @@ class VEY:
                                 variables["<" + get_val + ">"] = vey.variables["<" + get_val + ">"]
                     else:
                         for v in vey.variables.keys():
+                            if v in vey.protected:
+                                continue
                             variables[name + "." + v] = vey.variables[v]
                         for f in vey.functions.keys():
+                            if f in vey.protected:
+                                continue
                             functions[name + "." + f] = vey.functions[f]
                         for fs in vey.func_scope.keys():
+                            if fs in vey.protected:
+                                continue
                             func_scope[name + "." + fs] = vey.func_scope[fs]
                         for c in vey.classes.keys():
+                            if c in vey.protected:
+                                continue
                             classes[name + "." + c] = vey.classes[c]
                         for pc in vey.private_classes.keys():
+                            if pc in vey.protected:
+                                continue
                             private_c[name + "." + pc] = vey.private_classes[pc]
                         for p in vey.public.keys():
+                            if p in vey.protected:
+                                continue
                             public[name + "." + p] = vey.public[p]
                         for cc in vey.class_callers.keys():
                             class_callers[name + "." + cc] = vey.class_callers[cc]
                         for vi in vey.variable_info.keys():
+                            if vi in vey.protected:
+                                continue
                             variable_info[name + "." + vi] = vey.variable_info[vi]
                         for obj in vey.objects.keys():
+                            if obj in vey.protected:
+                                continue
                             objects[name + "." + obj] = vey.objects[obj]
                         for con in vey.constants.keys():
+                            if con in vey.protected:
+                                continue
                             constant[name + "." + con] = vey.constants[con]
                         
                     if vey.libraries:
@@ -3661,13 +3704,19 @@ class VEY:
                 self.error(131)
                 
         elif instruction.startswith("static ") and self.in_class[0]:
-            # static class method
+            # static class attributes
             code = instruction[7:]
+            
             self.function_creation(code, "pub", isclass=True, isstatic=True)
             
         # LAYER 2 OF PARSING
         elif instruction.startswith("const "):
             inst = instruction[6:].strip()
+            if "=" not in inst and inst not in self.variables:
+                self.predefined_var[inst] = "constant"
+                self.variables[inst] = Predefined
+                self.process_vars()
+                return
             self.assign_variable(inst, constant=True)
             self.process_vars()
         
@@ -3675,6 +3724,63 @@ class VEY:
             inst = instruction[4:].strip()
             self.assign_variable(inst, new=True)
             self.process_vars()
+        
+        elif instruction.startswith("protected "):
+            # 3 different objects that can be protected, 1 - Variables, 2 - Functions, 3 - Classes
+            # Can either be initialized immidietly after "protected" or use it on an existing variable, function, or class
+            instruction = instruction[10:].strip()
+            types = "plain"
+            if instruction.startswith("public "):
+                instruction = instruction[7:].strip()
+            elif instruction.startswith("private "):
+                types = "priv"
+                instruction = instruction[8:].strip()
+            
+            
+            # 1. Variable declaration
+            if not instruction.startswith(("func ", "class ")) and self.special_find(instruction, "=", ('"', "'", "(", "[", "{"), ("'", '"', ")", "]", "}")):
+                arg = instruction.split("=", 1)
+                name = arg[0].strip()
+                value = self.eval(arg[1].strip(), {}, self.variables)
+                self.variables[name] = value
+                if types == "pub" and self.in_class[1]:
+                    if not self.in_class[3]:
+                        self.special[self.in_class[0]]["variables"][name] = True
+                    else:
+                        self.classes[self.in_class[0]]["variables"][name] = value
+                elif types == "priv" and self.in_class[1]:
+                    if not self.in_class[3]:
+                        self.special[self.in_class[0]]["variables"][name] = False
+                elif types == "pub":
+                    self.public[name] = value # stored into public
+                elif types == "priv" and name in self.public.keys():
+                    del self.public[name]
+                self.process_vars()
+                self.variable_info[name]["isprotected"] = True 
+                self.protected[name] = ["public" if types in ["pub", "plain"] else "private", value]
+            elif instruction.startswith("class "):
+                name = self.handle_class(instruction, types=types)
+                if types == "priv":
+                    self.private_classes[name] = self.classes[name]
+                self.protected[name] = ["public" if types in ["pub", "plain"] else "private", VeyClass]
+            elif instruction.startswith("func"):
+                if not self.in_class[1]:
+                    self.function_creation(instruction, types, protected=True)
+                else:
+                    self.function_creation(instruction, types, isclass=True, protected=True)
+            elif not instruction.startswith(("func ", "class ")):
+                # pre defined variable, or makes an existing variable protected.
+                if instruction in self.variables and instruction in self.variable_info and instruction not in self.protected and not self.variable_info[instruction]["isprotected"]:
+                    self.variable_info[instruction]["isprotected"] = True
+                    self.protected[instruction] = ["public" if types in ["pub", "plain"] else "private", self.variables[instruction]]
+            
+                elif "=" not in instruction and instruction not in self.variables:
+                    self.predefined_var[instruction] = "protected"
+                    self.variables[instruction] = Predefined
+                    self.protected[instruction] = ["public" if types in ["pub", "plain"] else "private", Predefined]
+                    self.process_vars()
+                    return
+            
         
         elif any(instruction.startswith(dtype + " ") for dtype in self.datatypes):
             args = instruction.split(" ", 1)
@@ -3712,6 +3818,19 @@ class VEY:
                     tk = keyword.split(" * ", 1)
                     token = tk[0].strip()
                     instruction = tk[1].strip()
+            if "=" not in keyword and keyword not in self.variables and datatype in self.datatypes:
+                self.predefined_var[keyword] = datatype
+                self.variables[keyword] = Predefined
+                self.process_vars()
+                return
+            elif "=" not in keyword and keyword in self.variables and datatype in self.datatypes:
+                # checks whether it's replaceable or not
+                try:
+                    self.variables = self.datatype_convert(self.variables[keyword], datatype)
+                except Exceptions:
+                    self.error(107, type(self.variables[instruction]), datatype)
+                    return
+                self.variable_info[instruction]["datatype"] = datatype
             self.datatype_keyword(instruction, dt=datatype, token=token, ismap=ismap)
             self.process_vars()
             
@@ -3888,7 +4007,7 @@ class VEY:
         exact resolution checks used by the `call`-prefixed call handling,
         so a bare call is only recognized when `call` would have recognized it.
         """
-        if "." in name and any(name.startswith(aa + ".") and any(a not in aa.split(".")[0].strip() for a in self.bim) for aa in list(self.variables.keys())):
+        if "." in name and any(name.startswith(aa + ".") and any(a not in aa.split(".")[0].strip() for a in self.bim) for aa in list(self.variables.keys()) if aa not in self.library_name and aa not in self.name_library):
             l, r = tuple(name.split(".", 1))
             if any(r == a or a in r or r.startswith(a) for a in self.bim):
                 return False
@@ -3918,7 +4037,7 @@ class VEY:
         dt="<any>", constant=False,
         new=False, token=None,
         ismap=False, isexternal=False,
-        fromsystem=False
+        fromsystem=False, protected=False,
         ):
         """
         Main Level 2 of parsing
@@ -3960,7 +4079,6 @@ class VEY:
                 self.error(115, n)
             elif any(fc in n for fc in self.forbiden_chars + extra_forbids) and not fromsystem and n.strip().startswith(("$<<", "<<")) and (">>" in n or n.strip().endswith(">>")) and not isexternal:
                 self.error(116)
-        
         if not isinstance(left, list):
             if left not in self.variables.keys() or new:
                 self.constants[left] = [True, None]
@@ -3968,11 +4086,22 @@ class VEY:
                 self.variable_info[left] = {
                     "datatype": dt,
                     "constant": constant,
-                    "isprotected": False,
+                    "isprotected": protected,
                     "Immutable": False
                 }
             else:
-                if self.variable_info[left]["constant"]:
+                if left in self.predefined_var:
+                    if "constant" == self.predefined_var[left]:
+                        self.variable_info[left]["constant"] = True
+                        constant = True
+                    elif "protected" == self.predefined_var[left]:
+                        self.variable_info[left]["isprotected"] = True
+                        protected = True
+                    else:
+                        self.variable_info[left]["datatype"] = self.predefined_var[left]
+                        dt = self.predefined_var[left]
+                    del self.predefined_var[left]
+                elif self.variable_info[left]["constant"]:
                     if not self.attempt:
                         self.error(93, left)
                         return
@@ -3989,7 +4118,19 @@ class VEY:
                         "Immutable": False
                     }
                 else:
-                    if self.variable_info[l]["constant"]:
+                    if l in self.predefined_var:
+                        if "constant" == self.predefined_var[l]:
+                            self.variable_info[l]["constant"] = True
+                            constant = True
+                        elif "protected" == self.predefined_var[l]:
+                            self.variable_info[l]["isprotected"] = True
+                            protected = True
+                        else:
+                            self.variable_info[l]["datatype"] = self.predefined_var[l]
+                            dt = self.predefined_var[l]
+                        del self.predefined_var[l]
+                        
+                    elif self.variable_info[l]["constant"]:
                         if not self.attempt:
                             self.error(93, l)
                             return
@@ -4029,7 +4170,11 @@ class VEY:
                             return
                         self.variables[left] = self.objects[main]["variables"][attribute]
                     return
-                    
+                
+                elif main == "<any>":
+                    self.variables[left] = ANY # the class object
+                    return
+                
                 elif any(main.startswith(e + "(") for e in self.bif) and not main.endswith(")"):
                     self.error(109)
                     return
@@ -4618,7 +4763,9 @@ class VEY:
                         self.objects[self.in_class[2]]["variables"][l] = self.variables[l]
                 elif any(l in self.classes[vs]["variables"].keys() for vs in self.classes.keys()):
                     self.classes[self.in_class[0]]["variables"][l] = self.variables[l]
-            if l in self.constants and self.constants[l][0] and self.constants[l][1] == None and l in self.variables.keys():
+            if self.variable_info[l]["isprotected"]:
+                self.protected[l] = ["public", self.variables[l]]
+            elif l in self.constants and self.constants[l][0] and self.constants[l][1] == None and l in self.variables.keys():
                 self.constants[l][1] = self.variables[l]
             elif l in self.constants and self.constants[l][0] and self.constants[l][1] != None and l in self.variables.keys():
                 self.constants[l][0] = False
