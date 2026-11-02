@@ -79,7 +79,9 @@ class debug():
         \n DEB: [ File path: {self.vey.path / Path(self.vey.file_name).with_suffix(self.vey.file_extension)} ]\
         \nDEB: [ Variables:")
         for i in self.vey.variables:
-            print(f"{'constant ' if self.vey.variable_info[i]['constant'] else 'variable '} {str(self.vey.constants[i][0]):<5} {str(self.types(self.vey.variables[i])):<5} {str(i)+':':<10}{str(self.vey.variables[i])}")
+            print(f"{str(self.types(self.vey.variables[i])):<5} {str(i)+':':<10}{str(self.vey.variables[i])}")
+        for i in self.vey.variables:
+            print(f"{self.vey.variable_info[i]['datatype']} {str(i)+':'} {'constant' if self.vey.variable_info[i]['constant'] else 'variable'}, runtime constant: {str(self.vey.constants[i][0]):<5}, {'protected' if i in self.vey.protected else 'not protected'}")
     
     def print_libraries(self, code):
         if not self.debug:
