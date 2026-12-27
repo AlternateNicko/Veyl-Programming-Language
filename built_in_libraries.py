@@ -2,11 +2,15 @@
 import os, re
 import time
 import sys
+import difflib, inspect
+from collections import deque
 from pathlib import Path
 
 #from veyl import VEY
 VEY = None
 from bil_helper.bil_string_complete import StringToolkit
+from bil_helper import algokit as _algokit_mod
+from bil_helper.algokit import algo
 
 t, m, r, sys, json, au = None, None, None, None, None, None
 class libraries:
@@ -28,6 +32,7 @@ class libraries:
     - sys
     - smart
     - debug
+    - algokit  (bil_helper/algokit.py, 100+ algorithms behind algokit.algo("name", ...))
     """
     def __init__(self, data):
         self.data = data
@@ -202,6 +207,9 @@ class libraries:
 #                    elif man.startswith("profile(") and man.endswith(")"):
 #                        args = man[8:-1].strip()
 #                        # class_object or <module>
+                if "algokit" in self.library and instruction.startswith(self.library_name["algokit"] + "."):
+                    man = self.special_split(instruction, ".", ("'", '"'), ("'", '"'), limit=1)[1].strip()
+                    self.algokit_dispatch(man)
                         
                 return (self.variables, self.cnt)
             except Exception as e:
@@ -469,8 +477,8 @@ class libraries:
                         self.variables[left] = t.asctime()
                         return
                     if value is None:
-                        value = ""
-                    self.variables[left] = t.asctime(value)
+                        self.variables[left] = t.asctime()
+                    else: self.variables[left] = t.asctime(value)
                 elif man.startswith("localtime(") and man.endswith(")"):
                     args = man[10:-1].strip()
                     try:
@@ -680,6 +688,10 @@ class libraries:
             if "string" in self.library and right.startswith(self.library_name["string"] + "."):
                 man = self.special_split(right, ".", ("'", '"'), ("'", '"'), limit=1)[1]
                 self.variables[left] = self.string_dispatch(man.strip())
+                return tuple([self.variables])
+            if "algokit" in self.library and right.startswith(self.library_name["algokit"] + "."):
+                man = self.special_split(right, ".", ("'", '"'), ("'", '"'), limit=1)[1]
+                self.variables[left] = self.algokit_dispatch(man.strip())
                 return tuple([self.variables])
     
     # class methods for other library functions
@@ -1943,9 +1955,153 @@ class libraries:
     
         elif man.startswith("getcwd("):
             return str(self.path)
-    
+        
+        elif man.startswith("getsize("):
+            args = man[8:-1].strip()
+            value = self.eval(args, {}, self.variables, from_lib=True)
+            return os.path.getsize(value)
         return None
     
+    # ------------------------------------------------------------------
+    # algokit library (bil_helper/algokit.py)
+    #
+    #   x = algokit.algo("quick_sort", [3, 1, 2])
+    #   x = algokit.algo("bubble_sort", [3, 2, 1], one_swap=True)
+    #   x = algokit.quick_sort([3, 1, 2])          # shorthand, same thing
+    #   x = algokit.algo("list")                   # every algorithm by category
+    #   x = algokit.algo("help", "dijkstra")       # signature + options
+    #   algokit.algo("bubble_sort", arr, in_place=True)   # bare statement
+    #
+    # Error codes 1007-1013 live in error.py.
+    # ------------------------------------------------------------------
+    _ALGOKIT_CALL = re.compile(r"^([A-Za-z_]\w*)\(")
+    _ALGOKIT_KWARG = re.compile(r"^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$", re.DOTALL)
+    # algorithm parameters that need a Python callable; Veyl can't hand one over yet
+    _ALGOKIT_FUNCTION_PARAMS = ("key", "func")
+
+    def _algokit_hint(self, key):
+        close = difflib.get_close_matches(
+            key, list(_algokit_mod._ALGOS) + list(_algokit_mod._ALIASES), n=3)
+        return f" Did you mean: {', '.join(close)}?" if close else ""
+
+    def _algokit_result(self, value):
+        """Converts results Veyl has no type for into ones it does."""
+        if isinstance(value, (set, frozenset)):
+            try:
+                return sorted(value)
+            except TypeError:
+                return list(value)
+        if isinstance(value, deque):
+            return list(value)
+        return value
+
+    def algokit_dispatch(self, man):
+        """
+        Shared dispatch for the algokit library, used by both one_line() (bare
+        statements) and assign_variables() (assignments). `man` is everything
+        after `algokit.`. Returns the algorithm's result, or None when the call
+        failed (the error has already been reported through self.error()).
+        """
+        man = man.strip()
+        call = self._ALGOKIT_CALL.match(man)
+        if not call:
+            self.error(1005, man)
+            return None
+        if not man.endswith(")"):
+            self.error(68, f"algokit method call `{man}` is missing a closing `)`")
+            return None
+
+        method = call.group(1)
+
+        # ---- split the argument list into positional and keyword arguments ----
+        positional, keyword = [], {}
+        for raw in self._dispatch_args(man, method + "("):
+            if raw == "":
+                self.error(1005, man)          # e.g. algo("x", , 3)
+                return None
+            kw = self._ALGOKIT_KWARG.match(raw)
+            if kw:
+                if kw.group(1) in keyword:
+                    self.error(1014, method, f"keyword `{kw.group(1)}` was given more than once")
+                    return None
+                keyword[kw.group(1)] = self.eval(kw.group(2).strip(), {}, self.variables, from_lib=True)
+            else:
+                if keyword:
+                    self.error(1014, method, "a positional argument cannot follow a keyword argument")
+                    return None
+                v = self.eval(raw, {}, self.variables, from_lib=True)
+                positional.append(v)
+
+        # ---- which algorithm? algokit.algo("name", ...) or algokit.name(...) ----
+        if method == "algo":
+            if not positional or not isinstance(positional[0], str):
+                self.error(1007, type(positional[0]).__name__ if positional else "nothing")
+                return None
+            name, args = positional[0], positional[1:]
+        else:
+            name, args = method, positional
+
+        key = _algokit_mod._normalize(name)
+        fn = None
+        if key in ("list", "help"):
+            real = key
+            if args and not isinstance(args[0], str):
+                self.error(101, f"algokit.{key}()", "str", type(args[0]).__name__)
+                return None
+            if key == "help" and args:
+                try:
+                    _algokit_mod._resolve(args[0])
+                except ValueError:
+                    self.error(1008, args[0], self._algokit_hint(_algokit_mod._normalize(args[0])))
+                    return None
+        else:
+            try:
+                real = _algokit_mod._resolve(name)
+            except ValueError:
+                self.error(1008, name, self._algokit_hint(key))
+                return None
+            fn = _algokit_mod._ALGOS[real][1]
+
+        # ---- arguments that must be functions ----
+        if fn is not None:
+            try:
+                bound = inspect.signature(fn).bind_partial(*args, **keyword).arguments
+            except TypeError:
+                bound = {}          # wrong call shape: algo() below reports it properly
+            for pname in self._ALGOKIT_FUNCTION_PARAMS:
+                if bound.get(pname) is not None and not callable(bound[pname]):
+                    self.error(1013, real, pname)
+                    return None
+
+        # ---- run it and translate Python errors into Veyl errors ----
+        try:
+#            print(name, args, keyword)
+            result = algo(name, *args, **keyword)
+        except ValueError as e:
+            self.error(1010, real, str(e))
+            return None
+        except TypeError as e:
+            msg = str(e)
+            if ". See algo('help'" in msg:
+                # algokit's own "wrong arguments for this algorithm" report
+                msg = msg.split(". See algo('help'", 1)[0]
+                if msg.startswith(real + ": "):
+                    msg = msg[len(real) + 2:]
+                self.error(1009, real, msg)
+            else:
+                self.error(1011, real, msg)
+            return None
+        except ZeroDivisionError:
+            self.error(4)
+            return None
+        except MemoryError:
+            self.error(7)
+            return None
+        except Exception as e:      # KeyError, IndexError, OverflowError, RecursionError...
+            self.error(1012, real, f"{type(e).__name__}: {e}")
+            return None
+        return self._algokit_result(result)
+
     def get_injections(self):
         """
         Metadata describing methods this library wants veyl.py's execution
