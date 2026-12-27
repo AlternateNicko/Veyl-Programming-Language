@@ -304,7 +304,7 @@ class handle:
                 "catchable": True
             },
             57: {
-                "response": "TypeError: as() method expected a string argument, not `{arg1}`",
+                "response": "TypeError: `{arg1}` expected a string argument, not `{arg2}`",
                 "error": "TypeError",
                 "catchable": True
             },
@@ -314,12 +314,12 @@ class handle:
                 "catchable": True
             },
             59: {
-                "response": "SyntaxError: Invalid expression of pop() method !-> `{arg1}`",
+                "response": "SyntaxError: Invalid expression of pop() !-> `{arg1}`",
                 "error": "SyntaxError",
                 "catchable": False
             },
             60: {
-                "response": "IndexError: pop() method index is out of range",
+                "response": "IndexError: pop() index is out of range",
                 "error": "IndexError",
                 "catchable": True
             },
@@ -638,7 +638,7 @@ class handle:
                 "catchable": True
             },
             123: {
-                "response": "TypeError: method `{arg1}` expects a dictionary or a hash map type value, but got `{arg2}`",
+                "response": "TypeError: method/function `{arg1}` expects a dictionary or a hash map type value, but got `{arg2}`",
                 "error": "TypeError",
                 "catchable": True
             },
@@ -717,7 +717,118 @@ class handle:
                 "error": "OSError",
                 "catchable": True
             },
+            139: {
+                "response": "AccessError: Cannot access any valid value matching with an instance, `{arg1}`",
+                "error": "AccessError",
+                "catchable": False
+            },
             
+            140: {
+                "response": "SyntaxError: Function `{arg1}` has parameter `{arg2}` without a default value after a parameter that has one",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            141: {
+                "response": "SyntaxError: Parameter `{arg1}` of function `{arg2}` has `=` but no default value (use `=...` for a placeholder)",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            
+            # keyword arguments in calls (f(a, c=val)), yield / generators
+            142: {
+                "response": "SyntaxError: Positional argument follows keyword argument in call to function `{arg1}`",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            143: {
+                "response": "TypeError: Function `{arg1}` got an unexpected keyword argument `{arg2}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            144: {
+                "response": "TypeError: Function `{arg1}` got multiple values for argument `{arg2}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            145: {
+                "response": "TypeError: Function `{arg1}` is missing a value for required argument `{arg2}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            146: {
+                "response": "SyntaxError: Keyword `yield` can only be used inside a function",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            147: {
+                "response": "SyntaxError: Class method `{arg1}` contains `yield`, generator methods are not supported (use a normal function)",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            148: {
+                "response": "TypeError: next() expects a generator as its first argument, but got `{arg1}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            149: {
+                "response": "StopIterationError: Generator `{arg1}` has no more values to yield",
+                "error": "StopIterationError",
+                "catchable": True
+            },
+            150: {
+                "response": "GeneratorError: Generator `{arg1}` is already running",
+                "error": "GeneratorError",
+                "catchable": True
+            },
+            
+            # Function expansion
+            151: {
+                "response": "TypeError: count expects string and iterable type argument, but got `{arg1}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            152: {
+                "response": "ValueError: Invalid or overlapping element range configuration `{arg1}`",
+                "error": "ValueError",
+                "catchable": True
+            },
+            153: {
+                "response": "TypeError: Cannot convert value into the specified container type: {arg1}",
+                "error": "TypeError",
+                "catchable": True
+            },
+            154: {
+                "response": "SyntaxError: Cannot mix ranged and non-ranged element type declarations `{arg1}`",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            155: {
+                "response": "SyntaxError: `.{arg1}()` is no longer a method, use the built in function `{arg1}(value, ...)`",
+                "error": "SyntaxError",
+                "catchable": False
+            },
+            156: {
+                "response": "TypeError: {arg1}() expects {arg2} argument(s), but got {arg3}",
+                "error": "TypeError",
+                "catchable": True
+            },
+            157: {
+                "response": "TypeError: update() expects its 2nd argument to be a list of dictionaries or hash maps, but got `{arg1}` at index `{arg2}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            158: {
+                "response": "TypeError: `inject` keyword expects an object to inject to, but `{arg1}` is not an object type",
+                "error": "TypeError",
+                "catchable": True
+            },
+            159: {
+                "response": "TypeError: invalid name for value type in inject keyword, `{arg1}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            
+
             1000: {
                 "response": "InternalError: This error is caused by an Error that was unable to handle by Veyl's current error handler, and was passed through Python exceptions\nThis is not a problem within the users code, but most likely a problem with Veyl's system itself\n\
             Error Type: {arg1}\n\
@@ -755,6 +866,47 @@ class handle:
                 "response": "TypeError: sys expects a string value, but got `{arg1}` type",
                 "error": "TypeError",
                 "catchable": True
+            },
+            # algokit library (bil_helper/algokit.py)
+            1007: {
+                "response": "TypeError: `algokit.algo` expects the algorithm name (a string) as its first argument, but got `{arg1}`",
+                "error": "TypeError",
+                "catchable": True
+            },
+            1008: {
+                "response": "NameError: Algorithm `{arg1}` is not found in `algokit`.{arg2} Use algokit.algo(\"list\") to see all of them",
+                "error": "NameError",
+                "catchable": True
+            },
+            1009: {
+                "response": "TypeError: `algokit` algorithm `{arg1}` was called with the wrong arguments: {arg2}. Use algokit.algo(\"help\", \"{arg1}\") to see what it takes",
+                "error": "TypeError",
+                "catchable": True
+            },
+            1010: {
+                "response": "ValueError: `algokit` algorithm `{arg1}` rejected its input: {arg2}",
+                "error": "ValueError",
+                "catchable": True
+            },
+            1011: {
+                "response": "TypeError: `algokit` algorithm `{arg1}` can not work with the given data: {arg2}",
+                "error": "TypeError",
+                "catchable": True
+            },
+            1012: {
+                "response": "ValueError: `algokit` algorithm `{arg1}` failed on the given input: {arg2}",
+                "error": "ValueError",
+                "catchable": True
+            },
+            1013: {
+                "response": "TypeError: `algokit` algorithm `{arg1}` expects `{arg2}` to be a function, which can not be passed to a library call yet",
+                "error": "TypeError",
+                "catchable": True
+            },
+            1014: {
+                "response": "SyntaxError: Invalid argument list in `algokit.{arg1}`, {arg2}",
+                "error": "SyntaxError",
+                "catchable": False
             },
         }
         # this is a file that contains each error codes and outputs.
