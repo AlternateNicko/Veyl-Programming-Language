@@ -6,9 +6,12 @@ import os
 import copy
 import sys as system
 import time
+import threading
 from pathlib import Path
-from tqdm import tqdm
+#from tqdm import tqdm
 from itertools import zip_longest
+
+system.setrecursionlimit(7500)
 
 # this fix circular imports
 veylIO = None
@@ -35,7 +38,14 @@ try:
     import veylIO
 except Exception as e:
     pass
+try:
+    from veylhelper import VeylHelper
+except Exception as e:
+    pass
+
+from veylhelper import VeylHelper
 import veylIO
+import veyl_builtins
 
 _ASSIGN_FASTPATH_EXCLUDE = (
     '/<', 'output', 'ignore', 'quit()', 'inherit ', '<debug>',
@@ -182,48 +192,166 @@ class SafeEval(ast.NodeVisitor):
         else:
             raise ValueError(f"Unsupported operation: {ast.dump(node)} line {line}")
 
-class Vector:
+def _type_name(t):
+    """Readable name of a datatype or of an ElementSpec / ContainerSpec."""
+    return t.describe() if hasattr(t, "describe") else t.__name__
+
+# `start:end` inside an element range.  start: `.` (index 0), `:` (continue where the
+# previous range stopped) or an index.  end: `*` (end of the container) or an index (exclusive)
+_RANGE_BODY = re.compile(r"(\.|:|\d+)\s*:\s*(\*|\d+)")
+
+class ElementSpec:
     """
-    Dynamic, homogeneous sequence.
+    Positional element-type rules shared by Vector and Array.
 
     Veyl:
-        vector int * nums = [1, 2, 3]
+        int * vector a = [...]                    every element is an int
+        int * str * vector a = [...]              every element is an int or a str
+        int [.:5] str [::10] vector a = [...]     indexes 0-4 are int, 5-9 are str
+
+    A segment is (types, start, end).  `end` is exclusive, None means `*` (end of the container).
+    Indexes that no segment covers are rejected.
+    """
+    __slots__ = ("segments",)
+
+    def __init__(self, segments):
+        self.segments = segments
+
+    @classmethod
+    def uniform(cls, types):
+        return cls([(tuple(types), 0, None)])
+
+    @property
+    def is_uniform(self):
+        return len(self.segments) == 1 and self.segments[0][1] == 0 and self.segments[0][2] is None
+
+    def types_at(self, index):
+        for types, start, end in self.segments:
+            if index >= start and (end is None or index < end):
+                return types
+        return ()
+
+    def accepts(self, index, value):
+        return any(t is ANY or isinstance(value, t) for t in self.types_at(index))
+
+    def check(self, label, index, value):
+        if self.accepts(index, value):
+            return
+        types = self.types_at(index)
+        where = "" if self.is_uniform else f" at index {index}"
+        if not types:
+            raise TypeError(f"{label} has no element type assigned{where}")
+        raise TypeError(
+            f"{label} expects `{' | '.join(t.__name__ for t in types)}`{where}, "
+            f"but got `{type(value).__name__}`"
+        )
+
+    def describe(self):
+        def names(types):
+            return " | ".join(t.__name__ for t in types)
+        if self.is_uniform:
+            return names(self.segments[0][0])
+        return " ".join(
+            f"{names(t)}[{s}:{'*' if e is None else e}]" for t, s, e in self.segments
+        )
+
+class ContainerSpec:
+    """
+    A typed vector / array used as a hash map value type.
+
+    Veyl:
+        map <key: str, value: int * vector> scores = {"a": [1, 2], "b": [3]}
+    """
+    __slots__ = ("container", "elements")
+
+    def __init__(self, container, elements):
+        self.container = container
+        self.elements = elements
+
+    def build(self, values):
+        return self.container(self.elements, values)
+
+    def describe(self):
+        return f"{self.elements.describe()} * {self.container.__name__.lower()}"
+
+class _SpecSeq:
+    """Shared element checking for Vector and Array."""
+    _label = "Sequence"
+
+    def _init_spec(self, datatype):
+        # `datatype` is a plain type (old `vector int * x` form) or an ElementSpec
+        self.spec = datatype if isinstance(datatype, ElementSpec) else ElementSpec.uniform((datatype,))
+        self.datatype = datatype
+
+    def _check_type(self, value, index=None):
+        self.spec.check(self._label, len(self._data) if index is None else index, value)
+
+    def _validate(self, items):
+        for i, v in enumerate(items):
+            self.spec.check(self._label, i, v)
+
+    def _mutate(self, change):
+        # with positional ranges, inserting/removing shifts later elements into other ranges,
+        # so the whole result is re-validated before it replaces the data
+        candidate = list(self._data)
+        result = change(candidate)
+        self._validate(candidate)
+        self._data = candidate
+        return result
+
+    def __setitem__(self, index, value):
+        if self.spec.is_uniform:
+            self._check_type(value)
+            self._data[index] = value
+            return
+        def change(c):
+            c[index] = value
+        self._mutate(change)
+
+class Vector(_SpecSeq):
+    """
+    Dynamic sequence with strictly typed elements.
+
+    Veyl:
+        int * vector nums = [1, 2, 3]
+        int * str * vector mixed = [1, "a", 2]
+        int [.:5] str [::10] vector ranged = [...]
 
     - Size can change
-    - Every element must have the same datatype
+    - Every element must match the element type(s) assigned to its index
     """
+    _label = "Vector"
 
-    def __init__(self, datatype: type, values=None):
-        self.datatype = datatype
+    def __init__(self, datatype, values=None):
+        self._init_spec(datatype)
         self._data = []
 
         if values is not None:
-            for value in values:
-                self._check_type(value)
-                self._data.append(value)
-
-    def _check_type(self, value):
-        if self.datatype is ANY:
-            return
-        if not isinstance(value, self.datatype):
-            raise TypeError(
-                f"Vector expects `{self.datatype.__name__}`, "
-                f"but got `{type(value).__name__}`"
-            )
+            items = list(values)
+            self._validate(items)
+            self._data = items
 
     def append(self, value):
         self._check_type(value)
         self._data.append(value)
 
     def insert(self, index, value):
-        self._check_type(value)
-        self._data.insert(index, value)
+        if self.spec.is_uniform:
+            self._check_type(value)
+            self._data.insert(index, value)
+            return
+        self._mutate(lambda c: c.insert(index, value))
 
     def pop(self, index=-1):
-        return self._data.pop(index)
+        if self.spec.is_uniform:
+            return self._data.pop(index)
+        return self._mutate(lambda c: c.pop(index))
 
     def remove(self, value):
-        self._data.remove(value)
+        if self.spec.is_uniform:
+            self._data.remove(value)
+            return
+        self._mutate(lambda c: c.remove(value))
 
     def clear(self):
         self._data.clear()
@@ -231,12 +359,13 @@ class Vector:
     def __getitem__(self, index):
         return self._data[index]
 
-    def __setitem__(self, index, value):
-        self._check_type(value)
-        self._data[index] = value
-
     def __delitem__(self, index):
-        del self._data[index]
+        if self.spec.is_uniform:
+            del self._data[index]
+            return
+        def change(c):
+            del c[index]
+        self._mutate(change)
 
     def __len__(self):
         return len(self._data)
@@ -252,45 +381,32 @@ class Vector:
 
     def __str__(self):
         return str(self._data)
-    
+
     def __type__(self):
         return 'vector'
 
-class Array:
+class Array(_SpecSeq):
     """
-    Fixed-size, homogeneous sequence.
+    Fixed-size sequence with strictly typed elements.
 
     Veyl:
-        array int * nums = [1, 2, 3]
+        int * array nums = [1, 2, 3]
+        int [.:2] str [::*] array ranged = [1, 2, "a", "b"]
 
     - Size cannot change
     - Elements can change
-    - Every element must have the same datatype
+    - Every element must match the element type(s) assigned to its index
     """
+    _label = "Array"
 
-    def __init__(self, datatype: type, values):
-        self.datatype = datatype
+    def __init__(self, datatype, values):
+        self._init_spec(datatype)
         self._data = list(values)
-
-        for value in self._data:
-            self._check_type(value)
-
-    def _check_type(self, value):
-        if self.datatype is ANY:
-            return
-        if not isinstance(value, self.datatype):
-            raise TypeError(
-                f"Array expects `{self.datatype.__name__}`, "
-                f"but got `{type(value).__name__}`"
-            )
+        self._validate(self._data)
 
     def __getitem__(self, index):
         return self._data[index]
 
-    def __setitem__(self, index, value):
-        self._check_type(value)
-        self._data[index] = value
-
     def __len__(self):
         return len(self._data)
 
@@ -305,7 +421,7 @@ class Array:
 
     def __str__(self):
         return str(self._data)
-    
+
     def __type__(self):
         return 'array'
 
@@ -316,9 +432,12 @@ class HashMap:
 
     Veyl:
         map <key: str, value: int> score = {"a": 50, "b": 75, "c": 90}
-        
+        map <key: str, value: int * vector> lists = {"a": [1, 2], "b": [3]}
+
     Keys cannot be added or removed.
     Values can be changed, but must preserve their datatype.
+    A value type can be a typed vector / array (ContainerSpec), in which case
+    list / tuple values are converted into it and every element is checked.
     """
 
     def __init__(self, key_type, value_type, vey, values=None):
@@ -343,25 +462,33 @@ class HashMap:
             return False
         if not isinstance(key, self.key_type):
             raise TypeError(
-                f"hash map key must be {self.key_type.__name__}, "
+                f"hash map key must be {_type_name(self.key_type)}, "
                 f"got {type(key).__name__}"
             )
         return True
-    
+
     def _check_value(self, value):
+        """Validates `value` and returns what should actually be stored."""
         if self.value_type is ANY:
-            return
-        if not isinstance(value, self.value_type):
+            return value
+        if isinstance(self.value_type, ContainerSpec):
+            if isinstance(value, (list, tuple, Vector, Array)):
+                return self.value_type.build(value)
             raise TypeError(
-                f"hash map value must be {self.value_type.__name__}, "
+                f"hash map value must be {_type_name(self.value_type)}, "
                 f"got {type(value).__name__}"
             )
-        
-    
+        if not isinstance(value, self.value_type):
+            raise TypeError(
+                f"hash map value must be {_type_name(self.value_type)}, "
+                f"got {type(value).__name__}"
+            )
+        return value
+
     def __setitem__(self, key, value):
         if not self._check_key(key, fromsetitem=True):
             return
-        self._check_value(value)
+        value = self._check_value(value)
         self._data[key] = value
         if not self.initializing and len(self) != self._length:
             self._vey.error(118, key)
@@ -371,7 +498,7 @@ class HashMap:
     def __getitem__(self, key):
         self._check_key(key)
         return self._data[key]
-    
+
     def __delitem__(self, key):
         self._vey.error(118, key)
         return
@@ -399,9 +526,130 @@ class HashMap:
 
     def __str__(self):
         return str(self._data)
-    
+
     def __type__(self):
         return 'hash map'
+
+class KwArg:
+    """A keyword argument (`name=value`) found in a function call, resolved when the call binds its parameters."""
+    __slots__ = ("name", "value")
+    def __init__(self, name, value):
+        self.name = name
+        self.value = value
+    def __repr__(self):
+        return f"{self.name}={self.value!r}"
+
+# attributes of the interpreter that belong to "one running function" (its scope, its program counter,
+# its loop / if / match flags and the stacks it pushes onto). A generator owns its own copy of them;
+# they are swapped in when it is resumed and swapped out again when it yields or finishes.
+_GEN_STATE = (
+    "variables", "original_var", "global_scope", "return_type",
+    "cnt", "og_c", "Instructions",
+    "in_func", "func_name", "og_fname", "is_priv", "is_pub",
+    "traceback", "cache",
+    "in_if", "condition", "if_executed", "if_stack",
+    "breaking", "continuing", "loop_stack", "exec_fl",
+    "match", "match_value", "match_condition", "og_match", "case_fall_through",
+    "is_return", "return_val", "evals", "in_class",
+)
+
+_DEF_RE = re.compile(r'^(?:(?:public|private|protected|static)\s+)*(?:<?[\w<>]+>?\s+)?func\s')
+_CLASS_RE = re.compile(r'^(?:(?:public|private|protected)\s+)*class\s')
+
+class VeyGenerator:
+    """
+    Object returned when a function that contains `yield` is called.
+
+    The function body runs on its own (parked) Python thread, so everything - the program counter,
+    the local variables and any loops / ifs the `yield` sits inside - is kept exactly where it was
+    when it yielded. Only one thread ever runs at a time: `next()` hands control to the generator
+    thread and waits until it yields or finishes (see VEY.generator_next).
+    """
+    def __init__(self, vey, name, args, infunc, state):
+        self.vey = vey
+        self.name = name
+        self.args = args
+        self.infunc = infunc
+        self.state = state            # saved interpreter state of the generator while it is not running
+        self.thread = None
+        self.running = False
+        self.done = False
+        self.value = None             # the value handed out by the latest yield
+        self.return_value = None      # value of a `return` inside the generator (if any)
+        self.exc = None               # python exception raised inside the generator thread
+        self.attempt_delta = 0        # try-depth the generator is currently suspended inside of
+        self._to_gen = threading.Semaphore(0)
+        self._to_caller = threading.Semaphore(0)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        value, ok = self.vey.generator_next(self)
+        if not ok:
+            raise StopIteration
+        return value
+
+    def __deepcopy__(self, memo):
+        return self  # a generator is a reference object, copies of scopes share it
+
+    def __copy__(self):
+        return self
+
+    def __repr__(self):
+        return f"<veyl-generator: {self.name}>"
+
+    __str__ = __repr__
+
+    def __type__(self):
+        return 'generator'
+
+    def _main(self):
+        try:
+            self.vey.run_functions(self.name, self.args, self.infunc, _gen_run=True)
+            if self.vey.is_return:
+                self.return_value = self.vey.return_val
+        except BaseException as e:  # handed back to the caller thread, see generator_next
+            self.exc = e
+        finally:
+            self.done = True
+            self._to_caller.release()
+
+    def _spawn(self):
+        # the interpreter recurses deeply, so give generator threads a big stack when the OS allows it
+        for size in (64 * 1024 * 1024, 16 * 1024 * 1024, 0):
+            old = None
+            try:
+                old = threading.stack_size(size)
+            except (ValueError, RuntimeError):
+                pass
+            try:
+                t = threading.Thread(target=self._main, daemon=True, name=f"veyl-gen-{self.name}")
+                t.start()
+                return t
+            except RuntimeError:
+                continue
+            finally:
+                if old is not None:
+                    try:
+                        threading.stack_size(old)
+                    except (ValueError, RuntimeError):
+                        pass
+        raise RuntimeError("could not start a thread for generator")
+
+    def resume(self):
+        """Runs the generator until its next yield / its end. Called with the generator's state installed."""
+        if self.thread is None:
+            self.thread = self._spawn()
+        else:
+            self._to_gen.release()
+        self._to_caller.acquire()
+
+    def suspend(self, value):
+        """Called by the generator thread itself (yield): hands `value` over and parks until resumed."""
+        self.value = value
+        self._to_caller.release()
+        self._to_gen.acquire()
 
 class ANY:
     pass # this just marks the datatype for <any> SSE
@@ -459,6 +707,9 @@ class VEY:
             { body }
         - public [optional: datatype] func [name]([parameter])
             { body }
+            parameters can have default values: `[optional: datatype] [name]=[value]`
+            `[name]=...` is a placeholder default (the parameter becomes None when no value is given)
+            parameters with defaults must come after the ones without
             can be used either in a class (affects if it's either a class method)
             or can be used in normal function definitions (affects scope vision to anywhere in the program, including the program as modular imports)
         - private [optional: datatype] func [name]([parameter])
@@ -483,6 +734,7 @@ class VEY:
         - delete [variable][optional: key_or_index]
         - rename [name] as [new_name]
         - throw [Error name] ([output])
+        - yield [value] (makes the function a generator, resume it with next([generator]))
         - const [name] = value
         - new [name] = value
         - open [file] [mode] as [name]
@@ -521,7 +773,7 @@ class VEY:
         
         # LIBRARIES
         self.nplibs = special_library
-        self.libraries = ["math", "time", "random", "smart", "sys", "files", "os", "debug", "string", "numtools"] # libraries, these are built ins
+        self.libraries = ["math", "time", "random", "smart", "sys", "files", "os", "debug", "string", "numtools", "algokit"] # libraries, these are built ins
         new_lib = []
         for l in list(special_library.keys()):
             if not l in self.libraries:
@@ -551,6 +803,7 @@ class VEY:
         self.user_variables = {} # all user declared variables are loaded here
         self.sys_variables = {} # all SSE Value Variables are loaded here
         self.cnt = 0 # the main pointer to the line of code
+        self.gen_stack = [] # generators that are currently running (innermost last)
         self.traceback = {"<module>": self.cnt} # the traceback, tracing back to where errors originate
         self.classes = {} # name: {methods: {method name: same as funcs}, variables: {name: value}, inheritence: [class name]
         self.og_c = 0 # the count, but the count where the pointer is pointingj at, and not changed by any parsing actions
@@ -563,12 +816,9 @@ class VEY:
         
         # EVALUATIONS / CONSTANTS
         self.bif = ["num", "input", "eval", "exec", "length", "sort", "min", "mean", "max", "median", "mode", "sum", "range", "call", "reverse", "type", "format",
-            "zip", "dict", "map", "isinstance", "check", "open", "find", "id", "repr"
+            "zip", "dict", "map", "isinstance", "check", "open", "find", "id", "repr", "next"
         ] # for eval to: know if the expression they are evaluating has the languages codes
-        self.bim = ["cap", "low", "as", "rem", "strip", "split", "hasprefix", "hassuffix", "replace", "slice", "pop", "push", "read", "keys", "values", "items", "const",
-            "variable", "immutable", "mutable", "swap_case",
-            "push", "freeze", "set", "push", "write", "extend", "update",
-        ] # this one is for methods
+        self._temp_count = 0 # names the temporary values used by veyl_builtins
         self.pbi = ["output", "quit", "exec", "help"
         ] # this one is for plain built in functions
         self.forbiden_chars = [" ", "'", '"', "(", ")", "[", "]", "{", "}", "~", "`", "@", "*", "+", "<", ">", "%", "#", "!", "?", ",", ":", ";", "/"] # characters forbiden to non string names
@@ -619,11 +869,11 @@ class VEY:
         self.case_fall_through = False
         
         # COUNTERS / STACKS
-        self.in_smth = 0 # i forgot what this does
+        self.in_smth = 1 # i forgot what this does
         self.in_block = 0 # while exiting or skipping some if and else if statement, this turns true if it's inside a code block (code blocks startimg with { and ends with })
         self.exec_fl = 0 # if it's currently executing a loop (for loop or while loops)
         self.in_func = 0 # if it's currently inside a function
-        self.recursion_limit = 100 # veyl recursion limit
+        self.recursion_limit = 2000 # veyl recursion limit
         self.breaking = 0 # a stack counter that goes up for every loop that has been created, force breaks out of a loop
         self.continuing = 0 # a stack counter that goes up for every loop that has been created, continues the loop, skiping the iteration turn
         self.loop_stack = 0 # goes up for every while/for loops.
@@ -678,6 +928,8 @@ class VEY:
             "OSError": False,
             "InternalError": False,
             
+            'StopIterationError': False, # next() on a generator that has finished
+            'GeneratorError': False,
             'QuitError': False # Use for quit(), doesn't throw an error message, but does stop the program without directly ending the main python program
         }
         
@@ -842,6 +1094,10 @@ class VEY:
                         arg_values = [self.eval(a.strip(), globals, locals) for a in arg_exprs]
                     self.evals = False
                     return self.external_call[call_name](*arg_values)
+        if veyl_builtins.has_call(self, expression):
+            ok, value = veyl_builtins.evaluate(self, expression)
+            self.evals = False
+            return value
         # this eval has the ability to not just evaluate 1 expression, but multiple expressions, the language arbitrary codes, and more
         """Process of how eval handles an expression like
         variable = sum(var1) / length(var1) + var2 + mean(var3)
@@ -907,7 +1163,6 @@ class VEY:
             return (key, value)
         if arb:
             execution = False
-            methods = False
             if self.in_class[1] and self.in_class[2] and expression in self.objects[self.in_class[2]]["variables"].keys():
                 execution = True
             if "." in expression:
@@ -915,13 +1170,10 @@ class VEY:
                 pattern = r'(?<!\w)[+-]?(?:\d+\.\d+|\d+\.|\.\d+)(?!\w)'
                 if bool(re.search(pattern, expression)) and istrue:
                     execution = True
-                elif not bool(re.search(pattern, expression)) and istrue:
-                    split_arg = expression.split(".", 1)
-                    if True in [i in split_arg[1] for i in self.bim]: # double checks methods
-                        execution = True
-                        methods = True
+                elif istrue and expression.split(".", 1)[0].strip() in self.name_library:
+                    execution = True # library call
             for i in self.bif: #
-                if i in expression:
+                if self.special_find(expression, i + "(", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")) and expression.startswith(i + "(") and expression.endswith(")"):
                     if "." + i in expression:
                         continue
                     execution = True
@@ -984,7 +1236,7 @@ class VEY:
                     vals = []
                     for ex in expression:
                         # please don't tell me why it is like this
-                        self.assign_variable("<<temporary_variable>> = " + ex, methods, fromsystem=True) # this class method includes handling variable assignments and the functions for arbitrary
+                        self.assign_variable("<<temporary_variable>> = " + ex, fromsystem=True) # this class method includes handling variable assignments and the functions for arbitrary
                         expression = self.variables["<<temporary_variable>>"] # the name of the variable is like this because this may delete a existing variable that may have this name
                         vals.append(str(expression))
                     del self.variables["<<temporary_variable>>"] # it deletes it
@@ -1008,7 +1260,7 @@ class VEY:
                             name_var = expression
                             return self.classes[self.in_class[0]]["variables"][name_var]
                         
-                        self.assign_variable("<<temporary_variable>> = " + expression.strip(), methods, fromsystem=True) # if the expression doesn't contain any arithmetic characters (+ * - /), it runs this
+                        self.assign_variable("<<temporary_variable>> = " + expression.strip(), fromsystem=True) # if the expression doesn't contain any arithmetic characters (+ * - /), it runs this
                         expression = self.variables["<<temporary_variable>>"]
                         expression = str(expression)
                         del self.variables["<<temporary_variable>>"]
@@ -1087,6 +1339,8 @@ class VEY:
         which is then saved in self.cache
         booleans in variables means if its constant or not during it's first evaluation'
         """
+        if veyl_builtins.has_call(self, exp):
+            return {"expr": exp, "iseval": False, "variables": {}, "const": {}, "compiled": None}
         # cache loading
         if exp in self.cache["eval"].keys():
             change = True
@@ -1197,43 +1451,43 @@ class VEY:
         
     def execute(self, hastqdm=False):
         # main executer of the code, the start up
-        self.hastqdm = hastqdm
-        if hastqdm:
-            with tqdm(total=len(self.full_instructions), desc="Executing...",
-            ncols = 80, ascii=True
-            ) as pbar:
-                self.pbar = pbar
-                while True:
-                    # Check for error
-                    if True in self.Errors.values() and not self.attempt:
-                        return
-                    if self.recursion_limit == len(self.traceback):
-                        self.error(78)
-                        return
-                        
-                    if self.cnt >= len(self.Instructions):
-                        break # ends the program once the cnt reaches over the programs amount of line of code
-                    instruction = self.Instructions[self.cnt].strip()
-                    self.update_traceback()
-                    self.traceback["<module>"] = self.cnt
-                    if self.debug or self.adv_debug:
-                        self.run_injected_method("clear_debug_screen")
-                    if instruction is None or instruction == "ignore":
-                        pass
-                    else:
-                        result = self.execute_functions(instruction)
-                    
-                    if result != None and self.system_io:
-                        tqdm.write(result)
-                        result = None
-                    if self.debug and self.system_io or self.adv_debug and self.system_io:
-                        tqdm.write("_" *27)
-                        tqdm.write("\n" * 5)
-                        self.run_injected_method("render_debug_interface", instruction=instruction)
-                    self.cnt += 1
-                    self.og_c += 1
-                    self.pbar.update(1)
-                return
+#        self.hastqdm = hastqdm
+#        if hastqdm:
+#            with tqdm(total=len(self.full_instructions), desc="Executing...",
+#            ncols = 80, ascii=True
+#            ) as pbar:
+#                self.pbar = pbar
+#                while True:
+#                    # Check for error
+#                    if True in self.Errors.values() and not self.attempt:
+#                        return
+#                    if self.recursion_limit == len(self.traceback):
+#                        self.error(78)
+#                        return
+#                        
+#                    if self.cnt >= len(self.Instructions):
+#                        break # ends the program once the cnt reaches over the programs amount of line of code
+#                    instruction = self.Instructions[self.cnt].strip()
+#                    self.update_traceback()
+#                    self.traceback["<module>"] = self.cnt
+#                    if self.debug or self.adv_debug:
+#                        self.run_injected_method("clear_debug_screen")
+#                    if instruction is None or instruction == "ignore":
+#                        pass
+#                    else:
+#                        result = self.execute_functions(instruction)
+#                    
+#                    if result != None and self.system_io:
+#                        #tqdm.write(result)
+#                        result = None
+#                    if self.debug and self.system_io or self.adv_debug and self.system_io:
+#                        #tqdm.write("_" *27)
+#                        #tqdm.write("\n" * 5)
+#                        self.run_injected_method("render_debug_interface", instruction=instruction)
+#                    self.cnt += 1
+#                    self.og_c += 1
+#                    self.pbar.update(1)
+#                return
                 
         while True:
             # Check for error
@@ -1310,15 +1564,15 @@ class VEY:
                 if result != None and self.system_io:
                     if not self.hastqdm:
                         veylIO.vprint(result)
-                    else:
-                        tqdm.write(result)
+                    #else:
+                        #tqdm.write(result)
             if self.debug and self.system_io or self.adv_debug and self.system_io:
                 if not self.hastqdm:
                     veylIO.vprint("_" *27)
                     veylIO.vprint("\n" * 5)
-                else:
-                    tqdm.write("_", * 27)
-                    tqdm.write("\n", *5)
+#                else:
+#                    tqdm.write("_", * 27)
+#                    tqdm.write("\n", *5)
                 self.run_injected_method("render_debug_interface", instruction=instruction)
             self.cnt += 1
             self.og_c += 1
@@ -1676,6 +1930,10 @@ class VEY:
             return args[1:-1]
         if args == "":
             return ""
+        kw = re.match(r'^([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$', args, re.DOTALL)
+        if kw and not external:
+            # keyword argument: f(a, c=val)
+            return KwArg(kw.group(1), self.convert_arg(kw.group(2).strip()))
         try:
             return self.eval(args, {}, self.variables)
         except NameError:
@@ -1745,14 +2003,263 @@ class VEY:
         if token is None:
             return None
         if types == "array":
-            return Array(self.dt_conversion[token], list(value))
+            return Array(self.element_type(token), list(value))
         elif types == "vector":
-            return Vector(self.dt_conversion[token], list(value))
+            return Vector(self.element_type(token), list(value))
         elif types == "hashmap":
             tk = token
             key = self.dt_conversion[tk[0].strip()]
-            val = self.dt_conversion[tk[1].strip()]
+            val = self.resolve_value_type(tk[1])
+            if val is None:
+                return None
             return HashMap(key, val, self, dict(value))
+
+    def element_type(self, token):
+        """token is a plain datatype name (`vector int * x`) or an ElementSpec (`int * vector x`)."""
+        if isinstance(token, ElementSpec):
+            return token
+        return self.dt_conversion[token]
+
+    # ----- typed container syntax:  int [.:5] str [::10] vector name = [...] -----
+    _TYPE_WORD = re.compile(r"\s*(<any>|[A-Za-z_]\w*)")
+    _RANGE_TOKEN = re.compile(r"\s*\[([^\]]*)\]")
+    _STAR_TOKEN = re.compile(r"\s*\*")
+    _ELEMENT_WORDS = ("int", "str", "float", "bool", "list", "tuple", "set", "frozenset", "<any>")
+
+    def parse_type_prefix(self, text):
+        """
+        Reads `<types> vector|array` from the start of `text`.
+        Returns (container, groups, rest) where groups is [(type_name, range_text|None), ...],
+        or None when `text` does not start with that form (so the old syntax keeps working).
+        """
+        pos = 0
+        groups = []
+        while True:
+            m = self._TYPE_WORD.match(text, pos)
+            if not m:
+                return None
+            word = m.group(1)
+            pos = m.end()
+            if word in ("vector", "array"):
+                if not groups:
+                    return None  # `vector int * name` (old form) or a bare keyword
+                return word, groups, text[pos:].strip()
+            if word not in self._ELEMENT_WORDS:
+                return None
+            rng = None
+            mr = self._RANGE_TOKEN.match(text, pos)
+            if mr:
+                rng = mr.group(1)
+                pos = mr.end()
+            groups.append((word, rng))
+            ms = self._STAR_TOKEN.match(text, pos)
+            if ms:
+                pos = ms.end()
+
+    def build_element_spec(self, groups, text):
+        """Turns parsed (type, range) groups into an ElementSpec. Raises a Veyl error and returns None if invalid."""
+        ranged = [g for g in groups if g[1] is not None]
+        if not ranged:
+            types = []
+            for word, _ in groups:
+                t = self.dt_conversion[word]
+                if t not in types:
+                    types.append(t)
+            return ElementSpec.uniform(types)
+        if len(ranged) != len(groups):
+            self.error(154, text)
+            return None
+        segments = []
+        prev_end = 0
+        closed = False
+        for word, rng in groups:
+            m = _RANGE_BODY.fullmatch(rng.strip())
+            if not m:
+                self.error(151, rng.strip())
+                return None
+            start_tok, end_tok = m.group(1), m.group(2)
+            start = 0 if start_tok == "." else (prev_end if start_tok == ":" else int(start_tok))
+            end = None if end_tok == "*" else int(end_tok)
+            if closed or start < prev_end or (end is not None and end <= start):
+                self.error(152, text)
+                return None
+            segments.append(((self.dt_conversion[word],), start, end))
+            if end is None:
+                closed = True
+            else:
+                prev_end = end
+        return ElementSpec(segments)
+
+    def parse_typed_container(self, instruction):
+        """
+        Declaration form `<types> vector|array name = ...`.
+        Returns (container, ElementSpec, rest), None if this is not that form,
+        or False if it is but invalid (the error has already been raised).
+        """
+        parsed = self.parse_type_prefix(instruction)
+        if parsed is None:
+            return None
+        container, groups, rest = parsed
+        if not rest:
+            return None
+        spec = self.build_element_spec(groups, instruction.split(container, 1)[0].strip())
+        if spec is None:
+            return False
+        return container, spec, rest
+
+    def resolve_value_type(self, text):
+        """Map value type: a plain datatype name, or a typed vector / array (`int * vector`)."""
+        text = text.strip()
+        if text in self.dt_conversion:
+            return self.dt_conversion[text]
+        parsed = self.parse_type_prefix(text)
+        if parsed is None or parsed[2]:
+            self.error(114, text)
+            return None
+        container, groups, _ = parsed
+        spec = self.build_element_spec(groups, text)
+        if spec is None:
+            return None
+        return ContainerSpec(Vector if container == "vector" else Array, spec)
+
+    # ----- casts:  a = int b  /  a = int * vector b  /  a = map <key: str, value: int> b -----
+    _SCALAR_CAST = re.compile(r"(int|str|float|bool|list|tuple|set|frozenset)\s+(?![=+\-*/%<>!&|^,])(\S.*)", re.S)
+    _MAP_CAST = re.compile(r"map\s*<\s*key\s*:", re.S)
+    _CAST_STARTS = ("int", "str", "float", "bool", "list", "tuple", "set", "frozenset", "map", "<any>")
+    CAST_TMP = "__tmpv__"
+
+    def parse_cast(self, right):
+        """
+        Recognises a cast on the right-hand side of an assignment.
+        Returns ("scalar", type, source), ("container", (container, groups), source),
+        ("map", (key_text, value_text), source), False (invalid, error raised) or None (not a cast).
+        """
+        right = right.strip()
+        if right.startswith("map") and self._MAP_CAST.match(right):
+            close = right.find(">")
+            if close == -1:
+                return None
+            header = right[right.index("<") + 1:close]
+            source = right[close + 1:].strip()
+            parts = header.split(",", 1)
+            if len(parts) != 2 or not source or ":" not in parts[1] or parts[1].split(":", 1)[0].strip() != "value":
+                return None
+            return "map", (parts[0].split(":", 1)[1].strip(), parts[1].split(":", 1)[1].strip()), source
+        parsed = self.parse_type_prefix(right)
+        if parsed is not None and parsed[2]:
+            return "container", (parsed[0], parsed[1]), parsed[2]
+        m = self._SCALAR_CAST.fullmatch(right)
+        if m:
+            return "scalar", m.group(1), m.group(2).strip()
+        return None
+
+    def cast_scalar(self, value, type_obj):
+        """Converts one value to `type_obj`, raising Veyl errors like a normal conversion. Returns (ok, value)."""
+        if type_obj is ANY:
+            return True, value
+        name = type_obj.__name__
+        try:
+            return True, type_obj(value)
+        except ValueError:
+            if type_obj is int:
+                self.error(105, name, value)
+            else:
+                self.error(106, value, name)
+        except TypeError:
+            self.error(107, name, type(value).__name__)
+        return False, None
+
+    def cast_elements(self, values, spec, label):
+        """Casts each element to the type(s) of its index: kept if it already fits, converted if the index has one type."""
+        out = []
+        for i, v in enumerate(values):
+            types = spec.types_at(i)
+            if not types:
+                raise TypeError(f"{label} has no element type assigned at index {i}")
+            if any(t is ANY or isinstance(v, t) for t in types):
+                out.append(v)
+            elif len(types) == 1:
+                ok, v = self.cast_scalar(v, types[0])
+                if not ok:
+                    return None
+                out.append(v)
+            else:
+                spec.check(label, i, v)  # several allowed types and none match: strict error
+        return out
+
+    def run_cast(self, cast):
+        """Evaluates a parsed cast. Returns (ok, value)."""
+        kind, info, source = cast
+        try:
+            value = self.eval(source, {}, self.variables)
+        except NameError:
+            self.error(18, source)
+            return False, None
+        except ZeroDivisionError:
+            self.error(4)
+            return False, None
+        except Exception:
+            self.error(6, source)
+            return False, None
+        if kind == "scalar":
+            return self.cast_scalar(value, self.dt_conversion[info])
+        if kind == "container":
+            container, groups = info
+            spec = self.build_element_spec(groups, source)
+            if spec is None:
+                return False, None
+            label = "Vector" if container == "vector" else "Array"
+            try:
+                values = list(value)
+            except TypeError:
+                self.error(107, container, type(value).__name__)
+                return False, None
+            try:
+                items = self.cast_elements(values, spec, label)
+            except TypeError as e:
+                self.error(153, str(e))
+                return False, None
+            if items is None:
+                return False, None
+            return True, (Vector if container == "vector" else Array)(spec, items)
+        # map
+        key_text, value_text = info
+        key_type = self.dt_conversion.get(key_text)
+        if key_type is None:
+            self.error(114, key_text)
+            return False, None
+        value_type = self.resolve_value_type(value_text)
+        if value_type is None:
+            return False, None
+        try:
+            pairs = dict(value.items() if hasattr(value, "items") else value)
+        except (TypeError, ValueError):
+            self.error(107, "map", type(value).__name__)
+            return False, None
+        converted = {}
+        for k, v in pairs.items():
+            if key_type is not ANY and not isinstance(k, key_type):
+                ok, k = self.cast_scalar(k, key_type)
+                if not ok:
+                    return False, None
+            if isinstance(value_type, ContainerSpec):
+                try:
+                    v = self.cast_elements(list(v), value_type.elements, _type_name(value_type))
+                except TypeError as e:
+                    self.error(153, str(e))
+                    return False, None
+                if v is None:
+                    return False, None
+            elif value_type is not ANY and not isinstance(v, value_type):
+                ok, v = self.cast_scalar(v, value_type)
+                if not ok:
+                    return False, None
+            converted[k] = v
+        try:
+            return True, HashMap(key_type, value_type, self, converted)
+        except TypeError as e:
+            self.error(153, str(e))
+            return False, None
             
     def types(self, value, mode="p"):
         if mode == "p":
@@ -1818,9 +2325,9 @@ class VEY:
                             self.error(7)
                             return
                         if isinstance(e, NameError):
-                            self.error(18, main)
+                            self.error(18, arg)
                             return
-                        self.error(6, right)
+                        self.error(6, arg)
                         print(e)
                         return None
                     if not isinstance(boolean, bool):
@@ -1838,7 +2345,8 @@ class VEY:
                 
                 text += args[1:] + " "
                 expr_text += ops[args] + " "
-        self.cache["cond"][cond] = {"result": expr_text, "const": constants, "variables": variables} # cache the condition for even faster condition parsing
+        if not veyl_builtins.has_call(self, cond):
+            self.cache["cond"][cond] = {"result": expr_text, "const": constants, "variables": variables} # cache the condition for even faster condition parsing
         if isfalse:
             return False
         new_cond = self.eval(text, {}, self.variables)
@@ -2082,12 +2590,212 @@ class VEY:
     
         return False
         
-    def run_functions(self, name, provided_args, infunc):
+    @staticmethod
+    def _has_kw(argument):
+        return any(isinstance(a, KwArg) for a in argument)
+
+    def fill_defaults(self, fname, argument, arg, defaults, err_code):
+        """
+        Binds a call's arguments to the function's parameters.
+        Handles positional arguments, keyword arguments (`f(a, c=val)`) and default values,
+        so any parameter that has a default can be skipped. Returns (arguments, placeholder_names)
+        - one value per parameter, in parameter order - or (None, None) after raising an error.
+        `...` as a default is a placeholder: the parameter is bound to None and no datatype
+        conversion is attempted on it. Defaults are evaluated at call time, so every call gets a fresh value.
+        """
+        names = [a.split(">", 1)[1].strip() if a.startswith("<") else a.strip() for a in arg if a != ""]
+        total = len(names)
+        required = 0
+        for n in names:
+            if n in defaults:
+                break
+            required += 1
+        # `f()` reaches us as [''], which is "no arguments" once the first parameter is optional
+        given = [] if (list(argument) == [''] and required == 0) else list(argument)
+        positional = []
+        kwargs = {}
+        for a in given:
+            if isinstance(a, KwArg):
+                if a.name not in names:
+                    self.error(143, fname, a.name)
+                    return None, None
+                if a.name in kwargs:
+                    self.error(144, fname, a.name)
+                    return None, None
+                kwargs[a.name] = a.value
+            elif kwargs:
+                self.error(142, fname)
+                return None, None
+            else:
+                positional.append(a)
+        if len(positional) > total or (not kwargs and len(positional) < required):
+            expected = total if required == total else f"{required} to {total}"
+            self.error(err_code, fname, expected, len(given))
+            return None, None
+        for n in names[:len(positional)]:
+            if n in kwargs:
+                self.error(144, fname, n)
+                return None, None
+        result = list(positional)
+        placeholders = set()
+        for n in names[len(positional):]:
+            if n in kwargs:
+                result.append(kwargs[n])
+            elif n in defaults:
+                expr = defaults[n]
+                if expr == "...":
+                    result.append(None)
+                    placeholders.add(n)
+                else:
+                    result.append(self.convert_arg(expr))
+            else:
+                self.error(145, fname, n)
+                return None, None
+        return result, placeholders
+
+    # ---------------------------------------------------------------- generators (yield / next)
+    def _block_has_yield(self, block):
+        """True if a function body contains a `yield` of its own (yields inside nested functions/classes don't count)."""
+        depth = 0
+        skip_at = None
+        opened = False
+        for raw in block:
+            line = raw.strip()
+            delta = self._brace_delta(line)
+            if skip_at is None:
+                if _DEF_RE.match(line) or _CLASS_RE.match(line):
+                    if "{" in line and delta == 0:
+                        continue  # a definition that opens and closes on this one line
+                    skip_at = depth
+                    opened = delta > 0
+                    depth += delta
+                    continue
+                if re.match(r'yield(\s|$)', line) and not re.match(r'yield\s*=(?!=)', line):
+                    return True
+                depth += delta
+            else:
+                depth += delta
+                if depth > skip_at:
+                    opened = True
+                if opened and depth <= skip_at:
+                    skip_at = None
+        return False
+
+    def _function_info(self, name, infunc):
+        """Finds the stored definition of a user function the same way run_functions does."""
+        if not infunc:
+            return self.functions.get(name)
+        scope = self.func_scope.get(self.func_name)
+        if scope is None:
+            scope = self.func_scope.get(self.og_fname)
+        if scope is None:
+            return None
+        return scope["functions"].get(name)
+
+    def _capture_state(self):
+        state = {k: getattr(self, k) for k in _GEN_STATE}
+        state["in_class"] = list(self.in_class)
+        return state
+
+    def _install_state(self, state):
+        for k, v in state.items():
+            setattr(self, k, v)
+        self.in_class = list(state["in_class"])
+
+    def _create_generator(self, name, provided_args, infunc, info):
+        """Calling a function that contains `yield` doesn't run it: it checks the arguments and returns a generator."""
+        arg = list(info['args'])
+        defaults = info.get('defaults', {})
+        argument = provided_args
+        if defaults or self._has_kw(argument):
+            bound, _ = self.fill_defaults(name, argument, arg, defaults, 12)
+            if bound is None:
+                return None
+        elif len(argument) > len(arg) or len(argument) < len(arg):
+            if len(argument) > 0 and len(arg) > 0 and not (argument[0] == '' and arg[0] == ''):
+                self.error(12, name, len(argument), len(arg))
+                return None
+        # the generator starts from a fresh copy of "a function about to run" taken right now
+        state = self._capture_state()
+        state.update(
+            original_var=[], global_scope=[], return_type=[], if_stack=[],
+            traceback=dict(self.traceback),
+            breaking=0, continuing=0, loop_stack=0, exec_fl=0,
+            in_if=False, condition=False, if_executed=False,
+            match=False, match_value=None, match_condition=False, og_match=False, case_fall_through=False,
+            is_return=False, return_val=None, evals=False,
+        )
+        gen = VeyGenerator(self, name, list(argument), infunc, state)
+        self.return_val = [gen]
+        self.is_return = True
+        return None
+
+    def generator_next(self, gen):
+        """
+        Advances a generator to its next yield. Returns (value, True), or (None, False) when it is exhausted.
+        The caller's interpreter state is parked, the generator's saved state (its program counter, scope,
+        loop flags...) is installed, the generator runs, and then the two are swapped back.
+        """
+        if gen.running:
+            self.error(150, gen.name)
+            return None, False
+        if gen.done:
+            return None, False
+        caller_state = self._capture_state()
+        caller_attempt = self.attempt
+        self._install_state(gen.state)
+        self.attempt = caller_attempt + gen.attempt_delta
+        gen.running = True
+        self.gen_stack.append(gen)
+        try:
+            gen.resume()
+        finally:
+            self.gen_stack.pop()
+            gen.running = False
+            gen.attempt_delta = self.attempt - caller_attempt
+            if not gen.done:
+                gen.state = self._capture_state()
+            else:
+                gen.state = None
+            self._install_state(caller_state)
+            self.attempt = caller_attempt
+        if gen.exc is not None:
+            exc, gen.exc = gen.exc, None
+            raise exc
+        if gen.done:
+            return None, False
+        return gen.value, True
+
+    def handle_yield(self, instruction):
+        """yield [value[, value...]] - hands a value out of the running generator and parks it right here."""
+        if not self.gen_stack or self.in_func == 0:
+            self.error(146)
+            return
+        gen = self.gen_stack[-1]
+        arg = instruction[5:].strip()
+        values = []
+        if arg:
+            for part in self.special_split(arg, ",", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
+                values.append(self.eval(part.strip(), {}, self.variables))
+        rt = self.return_type[-1] if self.return_type else "<any>"
+        if rt not in ("<any>", "void"):
+            values = [self.datatype_convert(v, rt) for v in values]
+        if any(self.Errors.values()):
+            return  # evaluating the value failed, don't suspend
+        value = None if not values else (values[0] if len(values) == 1 else tuple(values))
+        gen.suspend(value)
+
+    def run_functions(self, name, provided_args, infunc, _gen_run=False):
         """
         runs a user defined function and process its arguments as variables,
         it also has a scope system where variables are refreshed but you can still access global variables
         the original variables in the main program are untouched
         """
+        if not _gen_run:
+            _info = self._function_info(name, infunc)
+            if _info is not None and _info.get("is_gen"):
+                # a function with `yield`: calling it just builds the generator
+                return self._create_generator(name, provided_args, infunc, _info)
         og_cond = self.is_priv
         og_cond1 = self.is_pub
         og_loop_md = (self.breaking, self.continuing, self.loop_stack, self.exec_fl)
@@ -2100,10 +2808,13 @@ class VEY:
             arg = self.functions[name]['args']
             ogc = self.functions[name]['ogc']
             count_ogc = self.functions[name]['end ogc']
+            defaults = self.functions[name].get('defaults', {})
             self.return_type.append(self.functions[name]["datatype"])
             self.is_pub = True
             self.is_priv = False
         else:
+            _scope = self.func_scope[self.func_name] if self.func_name in self.func_scope.keys() else self.func_scope[self.og_fname]
+            defaults = _scope["functions"][name].get('defaults', {})
             if self.func_name in self.func_scope.keys():
                 block = self.func_scope[self.func_name]["functions"][name]['block']
                 count = self.func_scope[self.func_name]["functions"][name]['end']
@@ -2121,7 +2832,15 @@ class VEY:
             argument = provided_args
             self.is_priv = True
             self.is_pub = False
-        if len(argument) > len(arg) or len(argument) < len(arg):
+        placeholders = set()
+        if defaults or self._has_kw(argument):
+            argument, placeholders = self.fill_defaults(name, argument, arg, defaults, 12)
+            if argument is None:
+                self.is_pub, self.is_priv = og_cond1, og_cond
+                self.breaking, self.continuing, self.loop_stack, self.exec_fl = og_loop_md
+                self.return_type.pop()
+                return None
+        elif len(argument) > len(arg) or len(argument) < len(arg):
             if len(argument) > 0 and len(arg) > 0 and not (argument[0] == '' and arg[0] == ''):
                 self.error(12, name, len(argument), len(arg))
                 return None
@@ -2164,7 +2883,8 @@ class VEY:
             if n.startswith("<"):
                 types = n.split(">", 1)
                 n = types[1]
-                value = self.datatype_convert(value, types[0][1:].strip())
+                if n.strip() not in placeholders:
+                    value = self.datatype_convert(value, types[0][1:].strip())
         
             if isinstance(value, (list, dict, Array, Vector, HashMap)):
                 value = copy.deepcopy(value)
@@ -2209,6 +2929,7 @@ class VEY:
         block = self.classes[name]["methods"][m_name]['block']
         count = self.classes[name]["methods"][m_name]['end']
         arg = self.classes[name]["methods"][m_name]['args'].copy()
+        defaults = self.classes[name]["methods"][m_name].get('defaults', {})
         ogc = self.classes[name]["methods"][m_name]['ogc']
         count_ogc = self.classes[name]["methods"][m_name]['end ogc']
         self.return_type.append(self.classes[name]["methods"][m_name]["datatype"])
@@ -2220,7 +2941,14 @@ class VEY:
         point = self.cnt
         og_loop_md = (self.breaking, self.continuing, self.loop_stack, self.exec_fl)
         self.breaking, self.continuing, self.loop_stack, self.exec_fl = 0, 0, 0, 0
-        if len(argument) > len(arg) or len(argument) < len(arg):
+        placeholders = set()
+        if defaults or self._has_kw(argument):
+            argument, placeholders = self.fill_defaults(m_name, argument, arg, defaults, 13)
+            if argument is None:
+                self.return_type.pop()
+                self.breaking, self.continuing, self.loop_stack, self.exec_fl = og_loop_md
+                return None
+        elif len(argument) > len(arg) or len(argument) < len(arg):
             if len(argument) > 0 and len(arg) > 0 and not (argument[0] == '' and arg[0] == ''):
                 self.error(13, m_name, len(arg), len(argument))
                 return None
@@ -2269,7 +2997,8 @@ class VEY:
             if n.startswith("<"):
                 types = n.split(">", 1)
                 n = types[1]
-                value = self.datatype_convert(value, types[0][1:].strip())
+                if n.strip() not in placeholders:
+                    value = self.datatype_convert(value, types[0][1:].strip())
             
             if isinstance(value, (list, dict, Array, Vector, HashMap)):
                 value = copy.deepcopy(value)
@@ -2484,9 +3213,15 @@ class VEY:
         if dt in ["array", "vector", "map"]:
             data_type = dt
         else:
-            line = instruction.split(" ", 1)
-            data_type = line[0].strip()
-            instruction = line[1].strip()
+            typed = self.parse_typed_container(instruction)
+            if typed is False:
+                return
+            if typed is not None:
+                data_type, token, instruction = typed
+            else:
+                line = instruction.split(" ", 1)
+                data_type = line[0].strip()
+                instruction = line[1].strip()
         if self.special_find(instruction, "=", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
             name = instruction.split("=", 1)[0].strip()
             self.assign_variable(instruction, dt=data_type, token=token, ismap=ismap)
@@ -2510,30 +3245,58 @@ class VEY:
         arg = arg.rstrip("{").strip()
         arg = arg[:-1].split('(', 1)
         name = arg[0]
-        func_arg = [a.strip() for a in arg[1].split(',')]
-        for c, a in enumerate(func_arg):
+        # split on commas outside strings/brackets so defaults like [1, 2] survive
+        raw_args = self.special_split(arg[1], ",", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
+        func_arg = []
+        defaults = {}  # parameter name -> raw default expression (`...` = placeholder)
+        seen_default = False
+        for a in raw_args:
+            a = a.strip()
+            default_expr = None
+            if a and self.special_find(a, "=", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
+                a, default_expr = a.split("=", 1)
+                a = a.strip()
+                default_expr = default_expr.strip()
+                if default_expr == "":
+                    self.error(141, a, name)
+                    return
             if " " in a and a.startswith(tuple(self.datatypes)):
                 arg_type = a.split(" ", 1)
                 dtype = "<" + arg_type[0].strip() + ">"
-                func_arg[c] = dtype + arg_type[1].strip() # argument type
-                continue
-            if a and any(ch in a for ch in self.forbiden_chars):
-                self.error(72, a, name)  # new error code, see below
+                pname = arg_type[1].strip()
+                func_arg.append(dtype + pname) # argument type
+            else:
+                if a and any(ch in a for ch in self.forbiden_chars):
+                    self.error(72, a, name)  # new error code, see below
+                    return
+                pname = a
+                func_arg.append(a)
+            if default_expr is not None:
+                defaults[pname] = default_expr
+                seen_default = True
+            elif seen_default and pname:
+                self.error(140, name, pname)
                 return
         block, count, eogc = self.get_block()
+        is_gen = self._block_has_yield(block)
+        if is_gen and isclass:
+            self.error(147, name)
+            return
         if types == "pub":
             if isclass:
-                self.classes[self.in_class[0]]["methods"][name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, "ogc": ogc, "end ogc": eogc, "datatype": dt, "type": acc_type, "isstatic": isstatic}
+                self.classes[self.in_class[0]]["methods"][name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, "ogc": ogc, "end ogc": eogc, "datatype": dt, "type": acc_type, "isstatic": isstatic, "defaults": defaults}
+                if isstatic:
+                    self.classes[self.in_class[0]]["static"]["methods"].append([name])
             else:
-                self.functions[name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc, 'datatype': dt}
+                self.functions[name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc, 'datatype': dt, 'defaults': defaults, 'is_gen': is_gen}
         else:
             if isclass:
-                self.classes[self.in_class[0]]["methods"][name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, "ogc": ogc, "end ogc": eogc, "datatype": dt, "type": acc_type}
+                self.classes[self.in_class[0]]["methods"][name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, "ogc": ogc, "end ogc": eogc, "datatype": dt, "type": acc_type, "defaults": defaults}
             else:
-                self.functions[name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc, 'datatype': dt}
+                self.functions[name] = {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc, 'datatype': dt, 'defaults': defaults, 'is_gen': is_gen}
                 if self.func_name not in self.func_scope.keys():
                     self.func_scope[self.func_name] = {"variables": {}, "functions": {}, "classes": {}}
-                self.func_scope[self.func_name]["functions"][name] =  {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc}
+                self.func_scope[self.func_name]["functions"][name] =  {'block': block, 'args': func_arg, 'end': count, 'start': start, 'ogc': ogc, 'end ogc': eogc, 'defaults': defaults, 'is_gen': is_gen}
                 self.func_scope[self.func_name]['functions'].update(self.functions)
                 self.func_scope[self.func_name]['functions'][name]['datatype'] = dt
         if protected:
@@ -2549,7 +3312,7 @@ class VEY:
         """where lines are processed through
         but further down the code, the lines breaks up into smaller and smaller peices
         where the code understands it with the help of other functions like
-        self.assign_variable(), self.methods(), and self.evals()
+        self.assign_variable() and self.eval()
         
         so that means there is a layer of parsing the program does instead of doing it by once
         this is the first layer, where lines are checked to where they should execute,
@@ -2626,6 +3389,26 @@ class VEY:
             else:
                 self.error(17, method, classes)
             return
+        
+        elif instruction.startswith("inject"):
+            arg = instruction[7:].strip().split(" with ")
+            # format: inject [object] with [type] [name]
+            object = arg[0].strip()
+            value = arg[1].strip().split(" " ,1)
+            types = value[0].strip()
+            name = value[1].strip()
+            if object not in self.objects:
+                self.error(158, object)
+                return
+            type_opt = ["static", "public", "private", "variable"]
+            if types not in type_opt:
+                self.error(159, types)
+                return
+            if types == "variable":
+                if name not in self.variables:
+                    self.error(18, name)
+                    return
+                
             
         elif instruction.startswith("<debug>"):
             # VEYL SOURCE CODE DEVELOPER DEBUGGING
@@ -2724,6 +3507,8 @@ class VEY:
                     break
                 self.og_c = ogc
                 self.exec_block(code, count)
+                if self.is_return:
+                    break
                 if self.continuing < self.loop_stack:
                     self.continuing += 1
                     continue
@@ -2739,6 +3524,18 @@ class VEY:
             self.cnt = count
             self.og_c = eogc
         
+        elif re.match(r'yield(\s|$)', instruction) and not re.match(r'yield\s*=(?!=)', instruction):
+            # turns the function into a generator: hands a value out and parks the function at this line
+            # until next() is called on its generator again
+            self.handle_yield(instruction)
+            return
+
+        elif instruction.startswith("next(") and instruction.endswith(")") and syntax_type != "assignment":
+            # next(generator) used as a statement, advances it and drops the value
+            self.assign_variable("<<next>> = " + instruction, fromsystem=True)
+            self.variables.pop("<<next>>", None)
+            return
+
         elif (instruction.startswith('return') and self.in_func > 0 or instruction.startswith('return') and self.in_class[1] and self.in_func > 0) and not syntax_type in ["assignment", "function"]:
             """
             this returns a value only when with in a function, this is used on variable assignments, when calling the function is needed.
@@ -2899,11 +3696,17 @@ class VEY:
                 iter = iter[:-1].strip()
             if iter.startswith("range(") and iter.endswith(")"):
                 iterable = list(self.ran(iter))
+            elif iter.startswith("call ") or self._is_bare_call(iter):
+                # `for x in some_function(...)`, mostly used with generators
+                self.assign_variable("<<for_iter>> = " + iter, fromsystem=True)
+                iterable = self.variables.pop("<<for_iter>>", None)
+                if any(self.Errors.values()):
+                    return None
             else:
                 iterable = self.eval(iter, {}, self.variables)
             if isinstance(iterable, str):
                 iterable = list(iterable)
-            if not isinstance(iterable, (list, tuple, dict, set, range, frozenset, str)):
+            if not isinstance(iterable, (list, tuple, dict, set, range, frozenset, str, VeyGenerator)):
                 self.error(87, self.types(iterable, "c"))
                 return None
             # variable check
@@ -2928,6 +3731,8 @@ class VEY:
                 self.og_c = ogc
                 code = self.prep_exec(block)
                 self.exec_block(code, count)
+                if self.is_return:
+                    break
                 if self.continuing < self.loop_stack:
                     self.continuing += 1
                     continue
@@ -2941,6 +3746,11 @@ class VEY:
             self.continuing -= 1
             self.cnt = count - 1
             self.og_c = eogc - 1
+        
+        elif veyl_builtins.is_single_call(self, instruction):
+            veyl_builtins.evaluate(self, instruction)
+            self.process_vars()
+            return
         
         elif instruction.startswith('call ') or self._is_bare_call(instruction):
             # calls a user defined function (also supports class methods, both inside a class and outside)
@@ -3074,7 +3884,7 @@ class VEY:
             if instruction.startswith(tuple(self.datatypes)):
                 self.datatype_keyword(instruction, types)
                 
-            if not instruction.startswith("func ") and "=" in instruction: # meaning it's a variable assignment
+            if not instruction.startswith("func ") and self.special_find(instruction, "=", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")): # meaning it's a variable assignment (an `=` inside a parameter list is a default value, not an assignment)
                 arg = instruction.split("=", 1)
                 name = arg[0].strip()
                 value = self.eval(arg[1].strip(), {}, self.variables)
@@ -3681,11 +4491,13 @@ class VEY:
                 code = self.prep_exec(block)
                 # first run
                 self.exec_block(code, count)
-                while self.run_condition(condition):
+                while self.run_condition(condition) and not self.is_return:
                     if any(a for a in list(self.Errors.values())):
                         break
                     self.og_c = ogc
                     self.exec_block(code, count)
+                    if self.is_return:
+                        break
                     if self.continuing < self.loop_stack:
                         self.continuing += 1
                         continue
@@ -3703,12 +4515,16 @@ class VEY:
             else:
                 self.error(131)
                 
-        elif instruction.startswith("static ") and self.in_class[0]:
+        elif instruction.startswith("static ") and self.in_class[1]:
             # static class attributes
-            code = instruction[7:]
-            
-            self.function_creation(code, "pub", isclass=True, isstatic=True)
-            
+            code = instruction[7:].strip()
+            if "=" in code and not code.startswith("func "):
+                self.assign_variable(inst, isstatic=True)
+            elif not "=" in code and not code.startswith("func ") and code in self.variables:
+                self.classes[self.in_class[0]]["static"]["variables"][code] = self.variables[code]
+            elif code.startswith("func "):
+                self.function_creation(code, "pub", isclass=True, isstatic=True)
+        
         # LAYER 2 OF PARSING
         elif instruction.startswith("const "):
             inst = instruction[6:].strip()
@@ -3782,6 +4598,13 @@ class VEY:
                     return
             
         
+        elif instruction.startswith(tuple(self.datatypes)) and (typed := self.parse_typed_container(instruction)) is not None:
+            # new form: int * vector name = [...] / int [.:5] str [::10] vector name = [...]
+            if typed is not False:
+                container, spec, rest = typed
+                self.datatype_keyword(rest, dt=container, token=spec, ismap=False)
+                self.process_vars()
+
         elif any(instruction.startswith(dtype + " ") for dtype in self.datatypes):
             args = instruction.split(" ", 1)
             datatype = args[0].strip()
@@ -3796,14 +4619,14 @@ class VEY:
                 if datatype == "map":
                     # map <key: type, value: type> name = ...
                     # can be hybrid depending on datatype of value
-                    # map <key: type, value: vector int *
+                    # map <key: type, value: int * vector>  (value can be a typed vector / array)
                     
                     ismap = True
                     if not self.special_find(keyword, ">", ('"', "'", "(", "[", "{"), ("'", '"', ")", "]", "}")):
                         self.datatype_keyword(keyword, dt=datatype, token=token, ismap=False)
                         self.process_vars()
                         return
-                    keyword = keyword.rsplit(">", 1)
+                    keyword = keyword.split(">", 1)
                     instruction = keyword[1].strip()
                     if keyword[0].startswith("<"):
                         tk = keyword[0][1:].strip().split(",")
@@ -3811,6 +4634,7 @@ class VEY:
                         key = tk[0].strip().split(":", 1)[1].strip()
                         value = tk[1].strip().split(":", 1)[1].strip()
                         token = [key, value]
+                    keyword = instruction
                 else:
                     # arrays and vectors are initiated in the same way
                     # vector type * name = ...
@@ -3839,6 +4663,8 @@ class VEY:
             self.process_vars()
             
         elif '.' in instruction:
+            if self.removed_method(instruction, keep=("push",)):
+                return None
             func = self.special_split(instruction, ".", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
             name = func[0]
             cnt = 1
@@ -4007,11 +4833,10 @@ class VEY:
         exact resolution checks used by the `call`-prefixed call handling,
         so a bare call is only recognized when `call` would have recognized it.
         """
-        if "." in name and any(name.startswith(aa + ".") and any(a not in aa.split(".")[0].strip() for a in self.bim) for aa in list(self.variables.keys()) if aa not in self.library_name and aa not in self.name_library):
-            l, r = tuple(name.split(".", 1))
-            if any(r == a or a in r or r.startswith(a) for a in self.bim):
-                return False
-            return True
+        if "." in name:
+            target, method = name.split(".", 1)
+            if target in self.variables and target not in self.library_name and target not in self.name_library:
+                return method not in veyl_builtins.NAMES + ("freeze", "set", "write", "extend", "update")
         if any(name == a for a in list(self.class_callers.keys())):
             return True
         if any(name.startswith(a + ".") for a in list(self.classes.keys())):
@@ -4033,11 +4858,12 @@ class VEY:
         return bool(name) and self._is_known_callable(name)
 
     def assign_variable(self,
-        instruction, run_method=False,
+        instruction,
         dt="<any>", constant=False,
         new=False, token=None,
         ismap=False, isexternal=False,
         fromsystem=False, protected=False,
+        isstatic=False
         ):
         """
         Main Level 2 of parsing
@@ -4051,6 +4877,58 @@ class VEY:
             return
         right = stuff[1].strip()
         
+        if self.removed_method(right):
+            return
+        # run built in function calls first, then assign the result like any variable
+        temp = flag = None
+        if veyl_builtins.has_call(self, right):
+            if veyl_builtins.is_single_call(self, right):
+                flag = right.split("(", 1)[0]
+            ok, result = veyl_builtins.evaluate(self, right)
+            if not ok:
+                return
+            self._temp_count += 1
+            temp = right = f"__vr{self._temp_count}__"
+            self.variables[temp] = result
+        
+        # this segment handles datatype convertion, the loop handles multiple in one expression and includes other values.
+        ops = [right]
+        has_op = self.special_find(right, ["+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<="],  ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
+        if has_op:
+            ops = self.ultimate_split(right, ["+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<="])
+        
+        ln = 0
+        operator = []
+        value = []
+        changes = False
+        
+        while ln < len(ops):
+            r = ops[ln]
+            if r in ["+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<="]:
+                operator.append(r)
+                ln += 1
+                continue
+            
+            # casts: a = int b / a = int * vector b / a = map <key: str, value: int> b
+            if r.startswith(self._CAST_STARTS):
+               cast = self.parse_cast(r)
+               if cast:
+                   ok, cast_value = self.run_cast(cast)
+                   if not ok:
+                       return
+                   changes = True
+                   value.append(cast_value)
+            else: value.append(r)
+            ln += 1
+            if ln >= len(ops):
+               break
+        operator.append("")
+        if changes:
+            right = ""
+            for v, o in zip(value, operator):
+               # print(v, o)
+                right += str(v) + " " + o + " "
+                
         # Handle values of string literals, so method doesnt get involved in strings
         ismethod = self.special_find(right, ".", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
         pattern = r'(?<!\w)[+-]?(?:\d+\.\d+|\d+\.|\.\d+)(?!\w)'
@@ -4158,7 +5036,7 @@ class VEY:
                 
         def built_in_functions(left, main, right, method):
             libs = False
-            try:
+            if True:
                 if main in list(self.variables.keys()):
                     if main not in self.class_callers.keys():
                         self.variables[left] = self.variables[main]
@@ -4208,6 +5086,28 @@ class VEY:
                     if value or value in [[], (), {}, "", 0]:
                         self.variables[left] = len(value)
                     return
+                elif main.startswith('next('):
+                    # next(generator) / next(generator, default)
+                    arg = self.special_split(main[5:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=1)
+                    gen = self.eval(arg[0].strip(), {}, self.variables)
+                    if not isinstance(gen, VeyGenerator):
+                        self.error(148, type(gen).__name__)
+                        return
+                    value, ok = self.generator_next(gen)
+                    if any(self.Errors.values()):
+                        return
+                    if not ok:
+                        if len(arg) == 2:
+                            value = self.eval(arg[1].strip(), {}, self.variables)
+                        else:
+                            self.error(149, gen.name)
+                            return
+                    if isinstance(left, list) and isinstance(value, tuple):
+                        for var, val in zip(left, value):
+                            self.variables[var] = val
+                    else:
+                        self.variables[left] = value
+                    return
                 elif main.startswith('range('):
                     self.variables[left] = self.ran(main)
                     return    
@@ -4230,6 +5130,7 @@ class VEY:
                 elif main.startswith('eval('):
                     arg = self.special_split(main[5:-1], ",", ("'", '"', "(", "{", "["), ('"', "'", ")", "]", "}"))
                     try:
+                        arb = False
                         if len(arg) > 1:
                             a1 = arg[1].strip()
                             globald = self.eval(a1, {}, self.variables)
@@ -4621,9 +5522,133 @@ class VEY:
                     self.variables[left] = value
                     return
                     
+                elif main.startswith("id("):
+                    arg = self.eval(main[3:-1].strip(), {}, self.variables)
+                    self.variables[left] = id(arg)
+                    return
                 
-                
+                elif main.startswith("isenclosed("):
+                    arg = self.special_split(main[11:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=4)
+                    string = self.eval(arg[0].strip(), {}, self.variables)
+                    left = self.eval(arg[1].strip(), {}, self.variables)
+                    right = self.eval(arg[2].strip(), {}, self.variables)
+                    return_index = self.eval(arg[3].strip(), {}, self.variables) if len(arg) == 4 else False
                     
+                    n = len(string)
+                    result = False
+                    indx = [n + 1, n + 2]
+                    
+                    for cnt_l in range(n):
+                        if not string.startswith(left, cnt_l):
+                            continue
+                    
+                        pos = string.find(right, max(0, cnt_l + 2 - len(right)))
+                    
+                        if pos != -1:
+                            cnt_r = pos + len(right)
+                            indx = [cnt_l, cnt_r]
+                            result = True
+                            break
+                    
+                    result = indx if return_index else result
+                    self.variables[left] = result
+                    return
+                elif main.startswith("haskey("):
+                    arg = self.special_split(main[7:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=2)
+                    map_value = self.eval(arg[0].strip(), {}, self.variables)
+                    key_name = self.eval(arg[1].strip(), {}, self.variables)
+                    if not isinstance(map_value, (dict, HashMap)):
+                        self.error(123, "haskey()", type(map_value).__name__)
+                    if key_name in map_value.keys():
+                        value = True
+                    value = False
+                    self.variables[left] = value
+                    return
+                
+                elif main.startswith("hasvalue("):
+                    arg = self.special_split(main[7:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=2)
+                    map_value = self.eval(arg[0].strip(), {}, self.variables)
+                    value_name = self.eval(arg[1].strip(), {}, self.variables)
+                    if not isinstance(map_value, (dict, HashMap)):
+                        self.error(123, "haskey()", type(map_value).__name__)
+                    if value_name in map_value.values():
+                        value = True
+                    value = False
+                    self.variables[left] = value
+                    return
+                
+                elif main.startswith("isconstant("):
+                    arg = main[11:-1].strip()
+                    if arg not in self.variables and arg not in self.constants:
+                        self.error(18, arg)
+                    self.variables[left] = self.constants[arg][0]
+                
+                elif main.startswith("remprefix("):
+                    arg = self.special_split(main[10:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=2)
+                    string = self.eval(arg[0], {}, self.variables)
+                    target = self.eval(arg[1], {}, self.variables)
+                    if not isinstance(string, str) or not isinstance(target, str):
+                        self.error(57, "remprefix(")
+                        return
+                    self.variables = string.remove_prefix(target)
+                    return
+                
+                elif main.startswith("remsuffix("):
+                    arg = self.special_split(main[10:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=2)
+                    string = self.eval(arg[0], {}, self.variables)
+                    target = self.eval(arg[1], {}, self.variables)
+                    if not isinstance(string, str) or not isinstance(target, str):
+                        self.error(57, "remsuffix(")
+                        return
+                    self.variables = string.remove_suffix(target)
+                    return
+                
+                elif main.startswith("index("):
+                    arg = self.special_split(main[6:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=4)
+                    if len(arg) < 2:
+                        self.error(156, "index()", "2 to 4", len(arg))
+                        return
+                    elif len(arg) > 4:
+                        self.error(156, "index()", "2 to 4", len(arg))
+                        return
+                    lst = self.eval(arg[0].strip(), {}, self.variables)
+                    target = self.eval(arg[1].strip(), {}, self.variables)
+                    start, end = None, None
+                    if len(arg) >= 3:
+                        start = self.eval(arg[2].strip(), {}, self.variables)
+                        if len(arg) == 4:
+                            end = self.eval(arg[3].strip(), {}, self.variables)
+                    if start is not None and end is not None:
+                        self.variables[left] = lst.index(target, start=start, end=end)
+                    elif start is not None:
+                        self.variables[left] = lst.index(target, start=start)
+                    elif end is not None:
+                        self.variables[left] = lst.index(target, end=end)
+                    else:
+                        self.variables[left] = lst.index(target)
+                    return
+                
+                elif main.startswith("update("):
+                    arg = self.special_split(main[7:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"), limit=2)
+                    if len(arg) != 2:
+                        self.error(156, "update()", "2", len(arg))
+                        return
+                    dictionary = self.eval(arg[0].strip(), {}, self.variables)
+                    listofdict = self.eval(arg[1].strip(), {}, self.variables)
+                    if not isinstance(dictionary, dict):
+                        self.error(123, type(dictionary).__name__)
+                        return
+                    if not isinstance(listofdict, list):
+                        self.error(41, listofdict)
+                        return
+                    for c, d in enumerate(listofdict):
+                        if not isinstance(d, dict):
+                            self.error(157, type(d).__name__, c)
+                            return
+                    self.variables[left] = dictionary.update(*listofdict)
+                    return
+                
+                
                 elif main in self.functions.keys():
                     arg = self.functions[main.strip()]
                     # just copies it as variable left name
@@ -4726,28 +5751,25 @@ class VEY:
                         for var, val in zip(left, value):
                             self.variables[var] = val
                     else: self.variables[left] = value
-            except Exception as e:
-                # If this error handler get commented out, it is a mistake, as it is for debugging purposes
-                if isinstance(e, ZeroDivisionError):
-                    self.error(4)
-                    return None
-                if isinstance(e, MemoryError):
-                    self.error(7)
-                    return
-                if isinstance(e, NameError):
-                    self.error(18, main)
-                    return
-                self.error(6, right)
-                print(e)
-                return None
-        if not run_method and not pre_run:
-            val = built_in_functions(left, main, right, ismethod)
-            if val == "<<from_library>>":
-                ismethod = False
-        else:
-            if ismethod:
-                self.methods(left, right)
-                return
+#            except Exception as e:
+#                # If this error handler get commented out, it is a mistake, as it is for debugging purposes
+#                if isinstance(e, ZeroDivisionError):
+#                    self.error(4)
+#                    return None
+#                if isinstance(e, MemoryError):
+#                    self.error(7)
+#                    return
+#                if isinstance(e, NameError):
+#                    self.error(18, main)
+#                    return
+#                self.error(6, right)
+#                print(e)
+#                return None
+        if not pre_run:
+            built_in_functions(left, main, right, ismethod)
+        if temp:
+            self.variables.pop(temp, None)
+            self.constants.pop(temp, None)
         # AFTER VARIABLE MANIPULATIONS
         if not isinstance(left, list):
             name = [left]
@@ -4761,8 +5783,11 @@ class VEY:
                     # class definition in self.classes
                     if self.in_class[2] in self.objects and l in self.objects[self.in_class[2]]["variables"].keys():
                         self.objects[self.in_class[2]]["variables"][l] = self.variables[l]
+                
                 elif any(l in self.classes[vs]["variables"].keys() for vs in self.classes.keys()):
                     self.classes[self.in_class[0]]["variables"][l] = self.variables[l]
+                if isstatic:
+                    self.classes[self.in_class[0]]["static"]["variables"][l] = self.variables[l]
             if self.variable_info[l]["isprotected"]:
                 self.protected[l] = ["public", self.variables[l]]
             elif l in self.constants and self.constants[l][0] and self.constants[l][1] == None and l in self.variables.keys():
@@ -4774,279 +5799,24 @@ class VEY:
                     dt = "hashmap"
                 self.variables[l] = self.datatype_convert(self.variables[l], dt, token=token)
                 self.variable_info[l]["datatype"] = "Nonetype" if dt == "void" else dt
-        if ismethod:
-            self.methods(left, right) # next is methods
+        if flag and not isinstance(left, list):
+            veyl_builtins.mark(self, left, flag)
         return
         
-    def methods(self, left, right):
-        """
-        3rd layer of parsing
-        this handles built in methods and assigns them to the variable
-        this also handles multiple built in methods instead of doing it one by one
-        """
-        try:
-            if '.' in right:
-                var_func = self.special_split(right, ".", ("'", '"'), ("'", '"'))
-                if var_func[0] not in self.variables:
-                    name = left
-                else:
-                    name = var_func[0]
-                cnt = 1
-                while cnt < len(var_func):
-                    if var_func[cnt].startswith('cap(') and var_func[cnt].endswith(')') :
-                        func = var_func[cnt][4:-1].strip()
-                        arg_er = list(func.split(',')) # list() because if no comma, it wouldnt be a list
-                        if func != '':
-                            self.error(54)
-                            break
-                        self.variables[left] = self.variables[name].upper() if isinstance(self.variables[name], str) else None
-                        if self.variables[left] is None:
-                            self.error(55, self.variables[left])
-                            return
-                    if var_func[cnt].startswith('low(') and var_func[cnt].endswith(')') :
-                        func = var_func[cnt][4:-1].strip()
-                        arg_er = list(func.split(','))
-                        if func != '':
-                            self.error(56, len(arg))
-                            return
-                        self.variables[left] = self.variables[name].lower() if isinstance(self.variables[name], str) else None
-                        if self.variables[left] is None:
-                            self.error(55, self.variables[left])
-                            return
-                    elif var_func[cnt].startswith('as(') and var_func[cnt].endswith(')'):
-                        params = self.special_split(var_func[cnt][3:-1].strip(), ",", ("'", '"', "(", "[", "{"), ("'", '"', ")", "]", "}"))
-                        if name in self.variables:
-                            try:
-                                args = params[0].strip()
-                                if args in self.variables:
-                                    arg = self.variables[args]
-                                    if arg not in ["int", "interger", "str", "string", "flt", "float", "list", "tuple", "vector", "array", "map"]:
-                                        pass
-                                    else:
-                                        args = arg
-                                        
-                                if args in ['int', 'interger']:
-                                    self.variables[left] = int(self.variables[name])
-                                    return
-                                elif args in ['str', 'string']:
-                                    self.variables[left] = str(self.variables[name])
-                                    return
-                                elif args in ['flt', 'float']:
-                                    self.variables[left] = float(self.variables[name])
-                                    return
-                                elif 'bool' == args:
-                                    self.variables[left] = bool(self.variables[name])
-                                    return
-                                elif "list" == args:
-                                    self.variables[left] = list(self.variables[name])
-                                    return
-                                elif "tuple" == args:
-                                    self.variables[left] = tuple(self.variables[name])
-                                    return
-                                elif "set" == args:
-                                    self.variables[left] = set(self.variables[name])
-                                    return
-                                elif "map" == args and len(params) == 1:
-                                    self.variables[left] = dict(self.variables[name])
-                                    return
-                                # these ones now requires arguments
-                                elif "array" == args:
-                                    if len(params) < 2:
-                                        self.error(110)
-                                        return
-                                    if params[1].strip() in self.dt_conversion.keys():
-                                        params[1] = self.dt_conversion[params[1].strip()]
-                                    else:
-                                        params[1] = self.eval(params[1].strip(), {}, self.variables, from_isinstance=True)
-                                    self.variables[left] = Array(params[1], self.variables[name])
-                                elif "vector" == args:
-                                    if len(params) < 2:
-                                        self.error(111)
-                                        return
-                                    if params[1].strip() in self.dt_conversion.keys():
-                                        params[1] = self.dt_conversion[params[1].strip()]
-                                    else:
-                                        params[1] = self.eval(params[1].strip(), {}, self.variables, from_isinstance=True)
-                                    self.variables[left] = Vector(params[1], self.variables[name])
-                                elif  "map" == args:
-                                    if len(params) < 2:
-                                        self.error(112)
-                                        return
-                                    elif len(params) < 3:
-                                        self.error(113)
-                                        return
-                                    if params[1].strip() in self.dt_conversion.keys():
-                                        params[1] = self.dt_conversion[params[1].strip()]
-                                    else:
-                                        params[1] = self.eval(params[1].strip(), {}, self.variables, from_isinstance=True)
-                                    if params[2].strip() in self.dt_conversion.keys():
-                                        params[2] = self.dt_conversion[params[2].strip()]
-                                    else:
-                                        params[2] = self.eval(params[2].strip(), {}, self.variables, from_isinstance=True)
-                                    self.variables[left] = HashMap(params[1], params[2], self, self.variables[name])
-                                else:
-                                    self.error(57, type(args).__name__)
-                                    return
-
-                            except ValueError:
-                                self.error(58, self.variables[name], args)
-                                return
-                    elif var_func[cnt].startswith('rem(') and var_func[cnt].endswith(')'):
-                        argu = var_func[cnt][4:-1].strip()
-                        if argu != "":
-                            func = self.eval(argu, {}, self.variables)
-                        else:
-                            func = argu
-                        self.variables[left] = self.variables[name].replace(func, "")
-                        return
-                    elif var_func[cnt].startswith("strip(") and var_func[cnt].endswith(")"):
-                        argu = var_func[cnt][6:-1].strip()
-                        if argu == "":
-                            argu = None
-                        self.variables[left] = self.variables[name].strip(argu) if argu is not None else self.variables[name].strip()
-                        return
-                    elif var_func[cnt].startswith("split(") and var_func[cnt].endswith(")"):
-                        argu = self.special_split(var_func[cnt][6:-1], ",", ("(", "'", '"', "[", "{"), (")", "'", '"', "]", "}"))
-                        group = self.eval(argu[0].strip(), {}, self.variables)
-                        if len(argu) > 1:
-                            limit = self.eval(argu[1].strip(), {}, self.variables)
-                            
-                            self.variables[left] = self.variables[name].split(group, limit)
-                        else:
-                            self.variables[left] = self.variables[name].split(group)
-                        return
-                        
-                    # strwith() method as startswith() and endwith() as endswith()
-                    elif var_func[cnt].startswith("hasprefix(") and var_func[cnt].endswith(')'):
-                        arg = var_func[cnt][10:-1].strip()
-                        arg = arg[1:-1] if arg.startswith('"') and arg.endswith('"') or arg.startswith("'") and arg.endswith("'") else arg
-                        if self.variables[name].startswith(arg):
-                            self.variables[left] = True
-                        else:
-                            self.variables[left] = False
-                            
-                    elif var_func[cnt].startswith("hassuffix(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][10:-1].strip()
-                        arg = arg[1:-1] if arg.startswith('"') and arg.endswith('"') or arg.startswith("'") and arg.endswith("'") else arg
-                        if self.variables[name].endswith(arg):
-                            self.variables[left] = True
-                        else:
-                            self.variables[left] = False
-                            
-                    elif var_func[cnt].startswith("replace(") and var_func[cnt].endswith(")"):
-                        arg = self.special_split(var_func[cnt][8:-1].strip(), ",", ("'", '"'), ("'", '"'))
-                        arg1 = self.eval(arg[0], {}, self.variables)
-                        arg2 = self.eval(arg[1], {}, self.variables)
-                        if arg1.startswith("(") and arg1.endswith(")"):
-                            arg1 = tuple(arg1)
-                        self.variables[left] = self.variables[name].replace(arg1, arg2)
-                    
-                    elif var_func[cnt].startswith("slice(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt].strip()[6:-1].strip()
-                        arg = self.special_split(arg, ",", ("(", "'", '"'), (")", "'", '"'))
-                        if not isinstance(arg, list):
-                            arg = [arg]
-                        for i, v in enumerate(arg):
-                            arg[i] = self.eval(v.strip(), {}, self.variables)
-                        if len(arg) < 3:
-                            if len(arg) < 2:
-                                arg.append(len(self.variables[name]))
-                            arg.append(1)
-                        if arg[0] == ":" and arg[1] != ":":
-                            value = self.variables[name][::int(arg[1])]
-                        elif arg[0] != ":" and arg[1] == ":":
-                            value = self.variables[name][int(arg[0])::int(arg[2])]
-                        else:
-                            value = self.variables[name][int(arg[0]):int(arg[1]):int(arg[2])]
-                        self.variables[left] = value
-                        
-                    elif var_func[cnt].startswith("pop(") and var_func[cnt].endswith(')'):
-                        arg = var_func[cnt][4:-1]
-                        if self.variable_info[name]["constant"]:
-                            self.error(117)
-                            return
-                        try:
-                            arg = self.eval(arg, {}, self.variables) if arg else arg
-                        except Exception as e:
-                            self.error(59, args)
-                            return
-                        if not arg:
-                            self.variables[left] = self.variables[name].pop()
-                        elif isinstance(arg, bool) and isinstance(self.variables[name], (list, Vector)):
-                            if arg:
-                                # pops like an FIFO
-                                self.variables[left] = self.variables[name].pop(0)
-                            else:
-                                # pops like the LIFO
-                                self.variables[left] = self.variables[name].pop()
-                        else:
-                            if isinstance(arg, int) and isinstance(self.variables[name], list):
-                                if 0 <= arg < len(self.variables[name]):
-                                    self.variables[left] = self.variables[name].pop(arg)
-                                else:
-                                    self.error(60)
-                                    return
-                            else:
-                                self.error(61, name)
-                                return
-                    elif var_func[cnt].startswith("push(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][5:-1].strip()
-                        value = self.eval(arg, {}, self.variables) # value to push
-                        self.variables[name].append(value)
-                        self.variables[left] = self.variables[name]
-                        
-                    elif var_func[cnt].startswith("read(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][5:-1]
-                        self.variables[left] = self.variables[name].read()
-                    elif var_func[cnt].startswith("keys(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][5:-1]
-                        if not isinstance(self.variables[name], (dict, HashMap)):
-                            self.error(123, "keys", type(self.variables[name]).__name__)
-                            return
-                        self.variables[left] = self.variables[name].keys()
-                    elif var_func[cnt].startswith("items(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][6:-1]
-                        if not isinstance(self.variables[name], (dict, HashMap)):
-                            self.error(123, "keys", type(self.variables[name]).__name__)
-                            return
-                        self.variables[left] = self.variables[name].items()
-                    elif var_func[cnt].startswith("values(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][7:-1]
-                        if not isinstance(self.variables[name], (dict, HashMap)):
-                            self.error(123, "keys", type(self.variables[name]).__name__)
-                            return
-                        self.variables[left] = self.variables[name].values()
-                    elif var_func[cnt].startswith("const(") and var_func[cnt].endswith(")"):
-                        arg = var_func[cnt][6:-1].strip()
-                        self.constants[left] = [True, self.variables[name]]
-                        self.variables[left] = self.variables[name]
-                    elif var_func[cnt].startswith("variable(") and var_func[cnt].endswith(")"):
-                        # opposite of constant
-                        arg = var_func[cnt][8:-1].strip()
-                        self.constants[left] = [False, self.variables[name]]
-                        self.variables[left] = self.variables[name]
-                    elif var_func[cnt].startswith("immutable(") and var_func[cnt].endswith(")"):
-                        if not isinstance(self.variables[name], str):
-                            self.error(101, ".immutable()", "str", self.types(self.variables[name]))
-                            return None
-                        self.variable_info[left]["Immutable"] = True # Special key for string literals only
-                    elif var_func[cnt].startswith("mutable(") and var_func[cnt].endswith(")"):
-                        if not isinstance(self.variables[name], str):
-                            self.error(101, ".mutable()", "str", self.types(self.variables[name]))
-                            return None
-                        self.variable_info[left]["Immutable"] = False
-                    elif var_func[cnt].startswith("swap_case(") and var_func[cnt].endswith(")"):
-                        if not isinstance(self.variables[name], str):
-                            self.error(101, ".string()", "str", self.types(self.variables[name]))
-                            return None
-                        self.variables[left] = self.variables[name].swapcase()
-                    cnt += 1
-                self.process_vars()
-            else:
-                return
-        except Exception as e:
-            self.error(8, right)
-            return
+    def removed_method(self, text, keep=()):
+        """Reports the old `value.method()` syntax. Returns True if `text` uses it."""
+        parts = self.special_split(text.strip(), ".", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
+        if len(parts) < 2:
+            return False
+        target = parts[0].strip()
+        if target not in self.variables and not target.startswith(('"', "'")):
+            return False
+        for part in parts[1:]:
+            name = part.split("(", 1)[0].strip()
+            if "(" in part and name in veyl_builtins.NAMES and name not in keep:
+                self.error(155, name)
+                return True
+        return False
     
     def plain_builtins(self, instruction):
         """
@@ -5296,8 +6066,7 @@ class VEY:
                         conts += str(i) + " "
                     return conts
                 self.assign_variable(f"<<output>> = {content}", fromsystem=True)
-                v = self.variables["<<output>>"]
-                del self.variables["<<output>>"]
+                v = self.variables.pop("<<output>>", None)
                 if isinstance(content, str) and isinstance(v, tuple):
                     t = ""
                     for i in v:
@@ -5327,7 +6096,7 @@ class VEY:
             inherits = True
             insts = insts[0]
             
-        self.classes[insts] = {"methods": {}, "variables": {"<dict>": {}, "<attr>": []}, "inherits": inheritances}
+        self.classes[insts] = {"methods": {}, "variables": {"<dict>": {}, "<attr>": []}, "inherits": inheritances, "static": {"variables": {}, "methods": []}}
         if inherits:
             for i in inheritances:
                 parent_const = {}
@@ -5537,29 +6306,8 @@ class VEY:
         return base.strip(), accessors
     
     def helper(self, topic):
-        if topic == "<none>":
-            print(f"""
-Welcome to Veyl's built in help utility function!
-Current version: {self.version}
-
-This interface gives you information, guides, and examples for Veyls syntax.
-Especially for users who are using the language for the first time and wants to learn more about it.
-There are 6 topics,
-Keyword, Functions, Methods, SSE, Modules, Symbols
-All having separate functionality and use cases.
-
-You can type these 6 topics to get a list of all the available elements it includes.
-
-Veyl is still under development.
-            """)
-            topic = input("help >>> ")
-        
-        topics = ["keyword", "functions", "methods", "sse", "modules", "symbols"]
-        functions = self.bif
-        methods = self.bim
-        keywords = ["if", "while", "else", "for", "break", "continue", "pass", "public", "private", "func", "import", "try", "catch", "throw", "return", "open", "static",
-            "sync", "desync", "delete", "new", "const", "load", "inherit", "global", "match", "case", "fallthrough", "call"]
-        modules = self.libraries
+        veylhelper = VeylHelper(self)
+        veylhelper.start(topic)
         
     
     def process_sse(self, code, types="syntax"):
