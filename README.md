@@ -300,14 +300,14 @@ while (True) {
 ```
 
 ___
-## Things to Note
+# Things to Note
 ___
 - This code was first developed around November of 2024, Where I only had been learning python for about 3 months.
 - This transpiled language is a hobby language and project, This project was develop with the purpose of teaching me more about python, programming, debugging, and more
 - There are parts of the Veyl source code that were written a year ago, where codes weren't structured properly, and some were written a few months ago, when I finally came back to work on to this language, which are structured neatly while still following the design of the program when i first written it.
 
 ___
-## What to expect
+# What to expect
 ___
 - you should expect tons of bugs, errors, and parsing problems. This language is still not bug free
 - The language is getting bug fixes and development everyday, updates frequently every week, but sometimes it won't be quick, as I (main contributor) am also busy with other things.
@@ -316,7 +316,7 @@ ___
 - Testing takes long, as most tests works while some tests doesn't. Each tests are Veyl test programs, most of the time, I always test after debugging, some of these programs works, while others doesn't. So some bug fixes makes little difference
 
 ___
-## Updates
+# Updates
 ___
 "veyl.py" is where the main source code is located.
 Veyl gets updates every 1-2 weeks for bug fixes, monthly for features
@@ -325,6 +325,6 @@ Veyl gets updates every 1-2 weeks for bug fixes, monthly for features
 • Major updates - Veyl gets updates that includes huge features, additions, bug fixes, and even reworks. These updates are mostly rare, sometimes just every few months or a year if I have the time. This type of update is important as it could majorly improve speed, optimizations, future development, or syntaxes.
 
 ___
-## Extra's
+# Extra's
 ___
 [VeylBinder](https://github.com/AlternateNicko/VeylBinder-Veyl2Python)
