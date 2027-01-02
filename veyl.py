@@ -23,7 +23,7 @@ if "VeylPL" not in system.path:
     except ImportError as e:
         pass
 try:
-    from error import handle
+    from error import handle, VeylInternalSystemError
 except ImportError as e:
     pass
 try:
@@ -335,6 +335,10 @@ class Vector(_SpecSeq):
         self._check_type(value)
         self._data.append(value)
 
+    def extend(self, values):
+        items = list(values)
+        self._mutate(lambda c: c.extend(items))  # all or nothing
+
     def insert(self, index, value):
         if self.spec.is_uniform:
             self._check_type(value)
@@ -520,6 +524,9 @@ class HashMap:
 
     def items(self):
         return self._data.items()
+    
+    def get(self, target, exception=None):
+        return self._data.get(target, exception)
 
     def __repr__(self):
         return repr(self._data)
@@ -643,7 +650,11 @@ class VeyGenerator:
             self.thread = self._spawn()
         else:
             self._to_gen.release()
-        self._to_caller.acquire()
+        try:
+            self._to_caller.acquire()
+        except BaseException:
+            self._to_caller.acquire()  # let the generator park before the caller's state goes back
+            raise
 
     def suspend(self, value):
         """Called by the generator thread itself (yield): hands `value` over and parks until resumed."""
@@ -823,6 +834,7 @@ class VEY:
         ] # this one is for plain built in functions
         self.forbiden_chars = [" ", "'", '"', "(", ")", "[", "]", "{", "}", "~", "`", "@", "*", "+", "<", ">", "%", "#", "!", "?", ",", ":", ";", "/"] # characters forbiden to non string names
         self.datatypes = ["<any>", "int", "str", "float", "bool", "list", "tuple", "vector", "array", "map", "set", "frozenset", "void"] # use for keywords
+        self.instant_ops = ["+=", "-=", "**=", "*=", "//=", "/=", "%="]
         self.dt_conversion = {
             "int": int,
             "str": str,
@@ -914,6 +926,7 @@ class VEY:
             'NameError': False,
             'ZeroDivisionError': False,
             'TypeError': False,
+            'AttributeError': False,
             'KeyError': False,
             'MemoryError': False,
             'ValueError': False,
@@ -1316,6 +1329,8 @@ class VEY:
             raise NameError("Unknown name")
         except ZeroDivisionError:
             raise ZeroDivisionError("can not divide by 0")
+        except (IndexError, KeyError):
+            raise  # a bad index / key must not turn into the source text
         except Exception:
             return value
         
@@ -1448,6 +1463,19 @@ class VEY:
         # save to cache
         self.cache["eval"][exp] = expression
         return expression
+    
+    def is_expression(self, string):
+        is_forced_raise = False if not self.cause_raise else True
+        if not self.cause_raise:
+            self.cause_raise = True
+        # If an error occured, it is not a valid expression
+        try:
+            test = self.eval(string, {}, self.variables)
+        except VeylInternalSystemError:
+            self.cause_raise = False if not is_forced_raise else True
+            return False
+        self.cause_raise = False if not is_forced_raise else True
+        return True
         
     def execute(self, hastqdm=False):
         # main executer of the code, the start up
@@ -1507,7 +1535,7 @@ class VEY:
             if instruction is None or instruction == "ignore":
                 pass
             else:
-                result = self.execute_functions(instruction)
+                result = self.run_instruction(instruction)
             
             if result != None and self.system_io:
                 veylIO.vprint(result)
@@ -1535,66 +1563,67 @@ class VEY:
         ogmv = self.match_value
         ogmc = self.match_condition
         self.match = ismatch
-        while self.cnt < len(self.Instructions):
-            # Check for errors
+        try:
+            while self.cnt < len(self.Instructions):
+                # Check for errors
             
-            instruction = self.Instructions[self.cnt].strip()
-            # an active error stops the block, except when the next line is a catch: that lets a
-            # try/catch nested inside this block still get the chance to handle its own error
-            if any(a for a in list(self.Errors.values())) and not fromcatch and not instruction.startswith("catch "):
-                break
-            if self.recursion_limit == len(self.traceback):
-                self.error(78)
-                return
-            self.update_traceback()
-            if self.debug or self.adv_debug:
-                self.run_injected_method("clear_debug_screen")
-            if (instruction is None
-                or instruction == "pass"
-                or instruction == "{"
-                or instruction == "}"
-                or instruction == ""
-            ):
-                pass
-            elif ismatch and not instruction.startswith("case "):
-                self.error(128, instruction)
-                return
-            else:
-                result = self.execute_functions(instruction)
-                if result != None and self.system_io:
+                instruction = self.Instructions[self.cnt].strip()
+                # an active error stops the block, except when the next line is a catch: that lets a
+                # try/catch nested inside this block still get the chance to handle its own error
+                if any(a for a in list(self.Errors.values())) and not fromcatch and not instruction.startswith("catch "):
+                    break
+                if self.recursion_limit == len(self.traceback):
+                    self.error(78)
+                    return
+                self.update_traceback()
+                if self.debug or self.adv_debug:
+                    self.run_injected_method("clear_debug_screen")
+                if (instruction is None
+                    or instruction == "pass"
+                    or instruction == "{"
+                    or instruction == "}"
+                    or instruction == ""
+                ):
+                    pass
+                elif ismatch and not instruction.startswith("case "):
+                    self.error(128, instruction)
+                    return
+                else:
+                    result = self.run_instruction(instruction)
+                    if result != None and self.system_io:
+                        if not self.hastqdm:
+                            veylIO.vprint(result)
+                        #else:
+                            #tqdm.write(result)
+                if self.debug and self.system_io or self.adv_debug and self.system_io:
                     if not self.hastqdm:
-                        veylIO.vprint(result)
-                    #else:
-                        #tqdm.write(result)
-            if self.debug and self.system_io or self.adv_debug and self.system_io:
-                if not self.hastqdm:
-                    veylIO.vprint("_" *27)
-                    veylIO.vprint("\n" * 5)
-#                else:
-#                    tqdm.write("_", * 27)
-#                    tqdm.write("\n", *5)
-                self.run_injected_method("render_debug_interface", instruction=instruction)
-            self.cnt += 1
-            self.og_c += 1
-            if self.hastqdm:
-                self.pbar.update(1)
-            if self.breaking < self.loop_stack or self.continuing < self.loop_stack:
-                break
-            if self.in_func == 0 and was_in or self.is_return:
-                break
-        if class_exec:
-            self.process_class_init()
+                        veylIO.vprint("_" *27)
+                        veylIO.vprint("\n" * 5)
+    #                else:
+    #                    tqdm.write("_", * 27)
+    #                    tqdm.write("\n", *5)
+                    self.run_injected_method("render_debug_interface", instruction=instruction)
+                self.cnt += 1
+                self.og_c += 1
+                if self.hastqdm:
+                    self.pbar.update(1)
+                if self.breaking < self.loop_stack or self.continuing < self.loop_stack:
+                    break
+                if self.in_func == 0 and was_in or self.is_return:
+                    break
+            if class_exec:
+                self.process_class_init()
+        finally:
             if class_exec:
                 self.variables = og_var
-        self.match = ogmatch
-        self.og_match = ogogmatch
-        self.match_condition = ogmc
-        self.match_value = ogmv
-        self.cnt = count
-        self.in_if = ogif
-        self.og_c = ogc
-        self.Instructions = original
-        return
+            self.match = ogmatch
+            self.og_match = ogogmatch
+            self.match_condition = ogmc
+            self.match_value = ogmv
+            self.cnt = count
+            self.in_if = ogif
+            self.og_c = ogc
+            self.Instructions = original
     
     def next_is_catch(self, start):
         # looks ahead from line index `start` (skipping blank lines) and tells if the next
@@ -1743,8 +1772,11 @@ class VEY:
                     self.classes[self.in_class[0]]["variables"][v] = self.variables[v]
                     if v not in self.classes[self.in_class[0]]["variables"]["<attr>"]:
                         self.classes[self.in_class[0]]["variables"]["<attr>"].append(v)
+            
             if self.in_class[2] is not None and self.in_class[2] in self.objects.keys() and v in self.objects[self.in_class[2]]["variables"].keys():
                 self.objects[self.in_class[2]]['variables'][v] = self.variables[v]
+                if v not in self.objects[self.in_class[2]]['variables']['<attr>']:
+                    self.objects[self.in_class[2]]['variables']['<attr>'].append(v)
             if v not in self.constants.keys():
                 self.constants[v] = [True, self.variables[v]]
             if v != "<dict>" and self.variables[v] != self.constants[v][1]:
@@ -1763,9 +1795,17 @@ class VEY:
         # class variables
         if self.in_class[1] and self.in_class[2] is not None and self.in_class[2] in self.objects.keys():
             self.objects[self.in_class[2]]["variables"]["<dict>"].update(self.objects[self.in_class[2]]["variables"])
+            for v in self.variables.keys():
+                if v in self.objects[self.in_class[2]]["variables"]["<attr>"] and v not in self.objects[self.in_class[2]]["variables"]:
+                    lst = self.objects[self.in_class[2]]["variables"]["<attr>"]
+                    del self.objects[self.in_class[2]]["variables"]["<attr>"][lst.index(v)]
         elif self.in_class[1]:
             self.classes[self.in_class[0]]["variables"]["<dict>"].update(self.classes[self.in_class[0]]["variables"])
-            
+            for v in self.variables.keys():
+                if v in self.classes[self.in_class[0]]["variables"]['<attr>'] and v not in self.classes[self.in_class[0]]["variables"]:
+                    lst = self.classes[self.in_class[0]]["variables"]["<attr>"]
+                    del self.classes[self.in_class[0]]["variables"]["<attr>"][lst.index(v)]
+                
         # public variables
         self.variables.update(self.public)
         self.global_var.update(self.variables)
@@ -1941,6 +1981,8 @@ class VEY:
             # silently substituted as if the raw text were valid data
             self.error(18, args)
             return None
+        except (IndexError, KeyError):
+            raise
         except Exception as e:
             return args
     def _balance_lists_inplace(self, list1, list2):
@@ -2325,10 +2367,12 @@ class VEY:
                             self.error(7)
                             return
                         if isinstance(e, NameError):
-                            self.error(18, arg)
+                            self.error(18, args)
                             return
-                        self.error(6, arg)
-                        print(e)
+                        if isinstance(e, (IndexError, KeyError, TypeError, RecursionError)):
+                            self.python_error(e, args)
+                        else:
+                            self.error(6, args)
                         return None
                     if not isinstance(boolean, bool):
                         self.error(11, boolean)
@@ -2368,6 +2412,42 @@ class VEY:
         self.Errors = errors.stderr(code, arg1, arg2, arg3)
         return
     
+    def python_error(self, e, context=""):
+        """Reports a python exception as the matching Veyl error, so it never leaks to the user."""
+        if isinstance(e, VeylInternalSystemError):
+            raise e  # force_raise mode: this already is a Veyl error
+        if any(self.Errors.values()):
+            return  # a Veyl error was already reported, this is only its fallout
+        if isinstance(e, ZeroDivisionError):
+            self.error(4)
+        elif isinstance(e, RecursionError):
+            self.error(78)
+        elif isinstance(e, MemoryError):
+            self.error(7)
+        elif isinstance(e, KeyError):
+            name = re.search(r"([A-Za-z_]\w*)\s*\[", context)
+            self.error(75, str(e.args[0]) if e.args else "?", name.group(1) if name else context)
+        elif isinstance(e, NameError):
+            missing = re.search(r"[`']([A-Za-z_]\w*)[`']", str(e))
+            self.error(18, missing.group(1) if missing else context)
+        elif isinstance(e, IndexError):
+            self.error(161, f"{e} in `{context}`")
+        elif isinstance(e, TypeError):
+            self.error(69, str(e))
+        elif isinstance(e, (ValueError, OverflowError)):
+            self.error(70, str(e))
+#        elif isinstance(e, AttributeError):
+#            self.error(162, f"{e} in `{context}`")
+        else:
+            self.error(1000, type(e).__name__, str(e))
+
+    def run_instruction(self, instruction):
+        try:
+            return self.execute_functions(instruction)
+        except Exception as e:
+            self.python_error(e, instruction)
+            return None
+
     def snapshot_throw(self, name, output):
         # freezes a user `throw` made inside a try, so it can be reported later if no catch handles it
         return handle(self.__dict__).throw_snapshot(name, output)
@@ -2713,7 +2793,7 @@ class VEY:
                 return None
         elif len(argument) > len(arg) or len(argument) < len(arg):
             if len(argument) > 0 and len(arg) > 0 and not (argument[0] == '' and arg[0] == ''):
-                self.error(12, name, len(argument), len(arg))
+                self.error(12, name, len(arg), len(argument))
                 return None
         # the generator starts from a fresh copy of "a function about to run" taken right now
         state = self._capture_state()
@@ -2743,20 +2823,21 @@ class VEY:
             return None, False
         caller_state = self._capture_state()
         caller_attempt = self.attempt
-        self._install_state(gen.state)
-        self.attempt = caller_attempt + gen.attempt_delta
-        gen.running = True
-        self.gen_stack.append(gen)
+        depth = len(self.gen_stack)
         try:
+            self._install_state(gen.state)
+            self.attempt = caller_attempt + gen.attempt_delta
+            gen.running = True
+            self.gen_stack.append(gen)
             gen.resume()
-        finally:
-            self.gen_stack.pop()
-            gen.running = False
             gen.attempt_delta = self.attempt - caller_attempt
-            if not gen.done:
-                gen.state = self._capture_state()
-            else:
-                gen.state = None
+            gen.state = None if gen.done else self._capture_state()
+        except BaseException:
+            gen.done, gen.state = True, None  # cannot be resumed safely
+            raise
+        finally:
+            del self.gen_stack[depth:]
+            gen.running = False
             self._install_state(caller_state)
             self.attempt = caller_attempt
         if gen.exc is not None:
@@ -2785,7 +2866,50 @@ class VEY:
         value = None if not values else (values[0] if len(values) == 1 else tuple(values))
         gen.suspend(value)
 
+    def _call_snapshot(self):
+        return {
+            "flags": {k: getattr(self, k) for k in ("is_pub", "is_priv", "breaking", "continuing", "loop_stack", "exec_fl", "in_func", "func_name", "og_fname", "Instructions", "cache")},
+            "depths": {k: len(getattr(self, k)) for k in ("return_type", "original_var", "global_scope")},
+            "in_class": list(self.in_class),
+            "access": {k: v.get("access") for k, v in self.special.items() if isinstance(v, dict)},
+            # only needed when the call does not finish
+            "variables": self.variables, "constants": dict(self.constants),
+            "pointer": (self.cnt, self.og_c), "traceback": dict(self.traceback),
+            "recursion_md": {k: list(v) for k, v in self.recursion_md.items()},
+        }
+
+    def _restore_call(self, snap, completed):
+        for k, v in snap["flags"].items():
+            setattr(self, k, v)
+        for k, depth in snap["depths"].items():
+            del getattr(self, k)[depth:]
+        self.in_class = snap["in_class"]
+        for k, v in snap["access"].items():
+            if v is None:
+                self.special[k].pop("access", None)
+            else:
+                self.special[k]["access"] = v
+        if not completed:  # rejected arguments or an exception: undo the half-made call
+            self.variables, self.constants = snap["variables"], snap["constants"]
+            self.cnt, self.og_c = snap["pointer"]
+            self.traceback.clear(); self.traceback.update(snap["traceback"])
+            self.recursion_md = snap["recursion_md"]
+
     def run_functions(self, name, provided_args, infunc, _gen_run=False):
+        snap, done = self._call_snapshot(), []
+        try:
+            return self._run_functions(name, provided_args, infunc, _gen_run, done)
+        finally:
+            self._restore_call(snap, bool(done))
+
+    def run_methods(self, name, m_name, object, object_name, provided_args, infunc, obj_name=None, isstatic=False):
+        snap, done = self._call_snapshot(), []
+        try:
+            return self._run_methods(name, m_name, object, object_name, provided_args, infunc, obj_name, isstatic, done)
+        finally:
+            self._restore_call(snap, bool(done))
+
+    def _run_functions(self, name, provided_args, infunc, _gen_run, done):
         """
         runs a user defined function and process its arguments as variables,
         it also has a scope system where variables are refreshed but you can still access global variables
@@ -2842,7 +2966,7 @@ class VEY:
                 return None
         elif len(argument) > len(arg) or len(argument) < len(arg):
             if len(argument) > 0 and len(arg) > 0 and not (argument[0] == '' and arg[0] == ''):
-                self.error(12, name, len(argument), len(arg))
+                self.error(12, name, len(arg), len(argument))
                 return None
         self.cnt = 0
         self.og_c = ogc + 1
@@ -2919,9 +3043,10 @@ class VEY:
         if isrecursive:
             self.recursion_md[name][1] -= 1
         del self.traceback[tname]
+        done.append(True)
         return
         
-    def run_methods(self, name, m_name, object, object_name, provided_args, infunc, obj_name=None, isstatic=False):
+    def _run_methods(self, name, m_name, object, object_name, provided_args, infunc, obj_name, isstatic, done):
         """
         almost the same code as run_function (because it is)
         but with a different responsibility... (which is just running user defined functions but cooler)
@@ -3027,6 +3152,7 @@ class VEY:
             self.cnt = count
             if self.return_type:
                 self.return_type.pop()
+            done.append(True)
             return self.return_val
         self.func_name = og_name
         self.constants = og_const
@@ -3050,6 +3176,7 @@ class VEY:
             if isrecursive:
                 self.recursion_md[m_name][1] -= 1
             del self.traceback[tname]
+        done.append(True)
         return
     
     def _split_index_chain(self, text):
@@ -3222,6 +3349,9 @@ class VEY:
                 line = instruction.split(" ", 1)
                 data_type = line[0].strip()
                 instruction = line[1].strip()
+                if data_type in ("array", "vector") and not instruction.startswith("func "):
+                    self.error(163, f"{data_type} {instruction}", data_type)
+                    return
         if self.special_find(instruction, "=", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
             name = instruction.split("=", 1)[0].strip()
             self.assign_variable(instruction, dt=data_type, token=token, ismap=ismap)
@@ -3327,13 +3457,14 @@ class VEY:
             instruction = instruction[0].strip()
         else:
             instruction = instruction.strip()
-
+        
         # identifies if it's variable assignment, function call, or a keyword
         syntax_type = "keyword"
         if "=" in instruction and self.special_find(instruction, "=", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
             syntax_type = "assignment"
         elif instruction.startswith(instruction + "("):
             syntax_type = "function"
+        
         if not instruction:
             return
             
@@ -3346,6 +3477,10 @@ class VEY:
         
         elif (instruction + "(").startswith(tuple(self.pbi)):
             return self.plain_builtins(instruction)
+        
+        elif syntax_encloser.has_sse(instruction, self):
+            parsed = self.process_sse(instruction)
+            return
         
         elif instruction.startswith('inherit ') and self.in_class[1]:
             """
@@ -3389,44 +3524,6 @@ class VEY:
             else:
                 self.error(17, method, classes)
             return
-        
-        elif instruction.startswith("inject"):
-            arg = instruction[7:].strip().split(" with ")
-            # format: inject [object] with [type] [name]
-            object = arg[0].strip()
-            value = arg[1].strip().split(" " ,1)
-            types = value[0].strip()
-            name = value[1].strip()
-            if object not in self.objects:
-                self.error(158, object)
-                return
-            type_opt = ["static", "public", "private", "variable"]
-            if types not in type_opt:
-                self.error(159, types)
-                return
-            if types == "variable":
-                if name not in self.variables:
-                    self.error(18, name)
-                    return
-                
-            
-        elif instruction.startswith("<debug>"):
-            # VEYL SOURCE CODE DEVELOPER DEBUGGING
-            # This is not for user purposes, after updates are surely complete, this gets deleted
-            inst = instruction[8:].strip()
-            if not self.system_io:
-                return
-            elif inst.startswith("var") and "_" not in inst:
-                veylIO.vprint(self.variables)
-            elif inst.startswith("var_") and inst.endswith("class"):
-                veylIO.vprint(self.classes[self.in_class[0]]["variables"])
-            elif inst.startswith("objects"):
-                veylIO.vprint(self.objects)
-            elif inst.startswith("var_value "):
-                arg = inst[10:].strip()
-                veylIO.vprint(self.variables[arg])
-            elif inst.startswith("function"):
-                veylIO.vprint(self.func_name)
             
         elif instruction.startswith('load '):
             """
@@ -4635,13 +4732,10 @@ class VEY:
                         value = tk[1].strip().split(":", 1)[1].strip()
                         token = [key, value]
                     keyword = instruction
-                else:
-                    # arrays and vectors are initiated in the same way
-                    # vector type * name = ...
-                    # finds type for * and name
-                    tk = keyword.split(" * ", 1)
-                    token = tk[0].strip()
-                    instruction = tk[1].strip()
+                elif not keyword.startswith("func "):
+                    self.error(163, instruction, datatype)
+                    return
+            
             if "=" not in keyword and keyword not in self.variables and datatype in self.datatypes:
                 self.predefined_var[keyword] = datatype
                 self.variables[keyword] = Predefined
@@ -4656,6 +4750,20 @@ class VEY:
                     return
                 self.variable_info[instruction]["datatype"] = datatype
             self.datatype_keyword(instruction, dt=datatype, token=token, ismap=ismap)
+            self.process_vars()
+        
+        elif any(i in instruction for i in self.instant_ops):
+            chosen = None
+            for i in self.instant_ops:
+                if self.special_find(instruction, i, ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}")):
+                    chosen = i
+                    
+            arg = self.special_split(instruction, chosen, ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"), limit=1)
+            left = arg[0].strip()
+            right = arg[1].strip()
+            operation = chosen[:-1]
+            expression = left + "=" + left + operation + right
+            self.assign_variable(expression)
             self.process_vars()
             
         elif '=' in instruction:
@@ -4681,8 +4789,11 @@ class VEY:
                         if args:
                             try:
                                 self.variables[name].append(self.eval(args, {}, self.variables))
+                            except (IndexError, KeyError, TypeError) as e:
+                                self.python_error(e, instruction)
+                                return None
                             except Exception as e:
-                                self.error(51, args)
+                                self.python_error(e, instruction) if isinstance(e, VeylInternalSystemError) else self.error(51, args)
                                 return None
                 elif func[cnt].startswith('freeze(') and func[cnt].endswith(')'):
                     if not isinstance(self.variables[name], set):
@@ -4733,6 +4844,7 @@ class VEY:
                     arg = func[cnt][7:-1].strip()
                     value = self.eval(arg, {}, self.variables)
                     self.variables[name].update(value)
+                
                 cnt += 1
             if self.library:
                 if any(instruction.strip().startswith(self.library_name[l] + ".") and l in self.library for l in self.nplibs.keys()):
@@ -4894,6 +5006,9 @@ class VEY:
         # this segment handles datatype convertion, the loop handles multiple in one expression and includes other values.
         ops = [right]
         has_op = self.special_find(right, ["+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<="],  ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"))
+        prefix = self.parse_type_prefix(right)
+        if prefix is not None and prefix[2]:
+            has_op = False  # the `*` in `int * vector x` belongs to the cast, it is not multiplication
         if has_op:
             ops = self.ultimate_split(right, ["+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<="])
         
@@ -4926,7 +5041,7 @@ class VEY:
         if changes:
             right = ""
             for v, o in zip(value, operator):
-               # print(v, o)
+                
                 right += str(v) + " " + o + " "
                 
         # Handle values of string literals, so method doesnt get involved in strings
@@ -4951,12 +5066,14 @@ class VEY:
             
         # test if it is an illegal SSE or variable name
         name_test = [left] if not isinstance(left, list) else [a for a in left]
-        extra_forbids = ["[", "(", "{", "]", ")", "}"]
+        extra_forbids = ["[", "(", "{", "]", ")", "}", " "]
         for n in name_test:
             if n.strip().startswith(("$<<", "<<")) and (">>" in n or n.strip().endswith(">>")) and not isexternal and not fromsystem:
                 self.error(115, n)
-            elif any(fc in n for fc in self.forbiden_chars + extra_forbids) and not fromsystem and n.strip().startswith(("$<<", "<<")) and (">>" in n or n.strip().endswith(">>")) and not isexternal:
+                return
+            elif " " in n or any(fc in n for fc in self.forbiden_chars + extra_forbids) and not fromsystem and n.strip().startswith(("$<<", "<<")) and (">>" in n or n.strip().endswith(">>")) and not isexternal:
                 self.error(116)
+                return
         if not isinstance(left, list):
             if left not in self.variables.keys() or new:
                 self.constants[left] = [True, None]
@@ -5031,7 +5148,10 @@ class VEY:
                     if isinstance(e, NameError):
                         self.error(18, main)
                         return
-                    self.error(6, right)
+                    if isinstance(e, (IndexError, KeyError, TypeError, RecursionError)):
+                        self.python_error(e, main)
+                    else:
+                        self.error(6, right)
                     return None
                 
         def built_in_functions(left, main, right, method):
@@ -5055,6 +5175,11 @@ class VEY:
                 
                 elif any(main.startswith(e + "(") for e in self.bif) and not main.endswith(")"):
                     self.error(109)
+                    return
+                    
+                elif main.startswith("repr("):
+                    arg = self.eval(main[5:-1].strip(), {}, self.variables)
+                    self.variables[left] = repr(arg)
                     return
                     
                 elif main.startswith('num('):
@@ -5590,7 +5715,7 @@ class VEY:
                     if not isinstance(string, str) or not isinstance(target, str):
                         self.error(57, "remprefix(")
                         return
-                    self.variables = string.remove_prefix(target)
+                    self.variables[left] = string.removeprefix(target)
                     return
                 
                 elif main.startswith("remsuffix("):
@@ -5600,7 +5725,7 @@ class VEY:
                     if not isinstance(string, str) or not isinstance(target, str):
                         self.error(57, "remsuffix(")
                         return
-                    self.variables = string.remove_suffix(target)
+                    self.variables[left] = string.removesuffix(target)
                     return
                 
                 elif main.startswith("index("):
@@ -5648,6 +5773,33 @@ class VEY:
                     self.variables[left] = dictionary.update(*listofdict)
                     return
                 
+                elif main.startswith("attr("):
+                    arg = main[5:-1].strip()
+                    if arg not in self.objects and arg not in self.classes:
+                        self.error(160, "attr()", arg)
+                        return
+                    attributes = self.objects[arg]["variables"]["<attr>"] if arg in self.objects else self.classes[arg]["variables"]["<attr>"]
+                   
+                    self.variables[left] = attributes
+                    return
+                
+                elif main.startswith("get("):
+                    arg = self.special_split(main[4:-1].strip(), ",", ('"', "'", "(", "[", "{"), ('"', "'", ")", "]", "}"), limit=2)
+                    if len(arg) < 2:
+                        self.error(156, "get", "2", len(arg))
+                        return
+                    elif len(arg) > 3:
+                        self.error(156, "get", "3", len(arg))
+                        return
+                    value = self.eval(arg[0].strip(), {}, self.variables)
+                    target = self.eval(arg[1].strip(), {}, self.variables)
+                    exception = self.eval(arg[2].strip(), {}, self.variables) if len(arg) == 3 else None
+                    if not isinstance(value, (dict, HashMap)):
+                        self.error(123, "get()", type(value).__name__)
+                        return
+                    
+                    self.variables[left] = value.get(target, exception)
+                    return
                 
                 elif main in self.functions.keys():
                     arg = self.functions[main.strip()]
@@ -5751,6 +5903,9 @@ class VEY:
                         for var, val in zip(left, value):
                             self.variables[var] = val
                     else: self.variables[left] = value
+        if not pre_run:
+            if True:
+                built_in_functions(left, main, right, ismethod)
 #            except Exception as e:
 #                # If this error handler get commented out, it is a mistake, as it is for debugging purposes
 #                if isinstance(e, ZeroDivisionError):
@@ -5765,8 +5920,6 @@ class VEY:
 #                self.error(6, right)
 #                print(e)
 #                return None
-        if not pre_run:
-            built_in_functions(left, main, right, ismethod)
         if temp:
             self.variables.pop(temp, None)
             self.constants.pop(temp, None)
@@ -6082,7 +6235,10 @@ class VEY:
                 if isinstance(e, MemoryError):
                     self.error(7)
                     return
-                self.error(46, content)
+                if isinstance(e, (IndexError, KeyError, TypeError, AttributeError, RecursionError)):
+                    self.python_error(e, content)
+                elif not any(self.Errors.values()):
+                    self.error(46, content)
                 return None
 
     def handle_class(self, line):
@@ -6308,11 +6464,11 @@ class VEY:
     def helper(self, topic):
         veylhelper = VeylHelper(self)
         veylhelper.start(topic)
-        
-    
+            
     def process_sse(self, code, types="syntax"):
         data = syntax_encloser.Data(self)
         # this is a beta feature, only library has functionality for Custom Module Injections
+
         if types == "syntax":
             sse = syntax_encloser.SyntaxSSE(data, code)
             
@@ -6328,5 +6484,5 @@ class VEY:
         elif types == "deep":
             sse = syntax_encloser.DeepSA(data, code)
         value = sse.parse()
-        if value is None:
-            return
+        value = sse.execute(value)
+        return value

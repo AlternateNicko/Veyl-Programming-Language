@@ -827,6 +827,12 @@ class handle:
                 "error": "TypeError",
                 "catchable": True
             },
+            160: {
+                "response": "TypeError: `{arg1}` expects a class object argument, but got `{arg2}` instead",
+                "error": "TypeError",
+                "catchable": True
+            },
+            
             
 
             1000: {
@@ -906,6 +912,13 @@ class handle:
             1014: {
                 "response": "SyntaxError: Invalid argument list in `algokit.{arg1}`, {arg2}",
                 "error": "SyntaxError",
+                "catchable": False
+            },
+            
+            # These are error 161 variants, continuations of error 161, the 2 digits after it are their error code.
+            16101: {
+                "response": "SSESyntaxError: No valid SSE named `{arg1}`",
+                "error": "SSESyntaxError",
                 "catchable": False
             },
         }
